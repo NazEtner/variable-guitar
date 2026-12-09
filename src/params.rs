@@ -82,6 +82,8 @@ pub struct VariableGuitarParams {
     pub drive: FloatParam,
     #[id = "stages"]
     pub preamp_stages: IntParam,
+    #[id = "ckcap"]
+    pub cathode_cap: FloatParam,
     #[id = "bass"]
     pub bass: FloatParam,
     #[id = "middle"]
@@ -101,8 +103,72 @@ pub struct VariableGuitarParams {
     #[id = "micdist"]
     pub mic_distance: FloatParam,
 
+    #[id = "cabback"]
+    pub cab_back: FloatParam,
+    #[id = "room"]
+    pub room: FloatParam,
+
+    // --- エフェクト ---
+    #[id = "compon"]
+    pub comp_on: BoolParam,
+    #[id = "compsus"]
+    pub comp_sustain: FloatParam,
+    #[id = "compatk"]
+    pub comp_attack: FloatParam,
+    #[id = "complvl"]
+    pub comp_level: FloatParam,
+    #[id = "odon"]
+    pub od_on: BoolParam,
+    #[id = "oddrive"]
+    pub od_drive: FloatParam,
+    #[id = "odtone"]
+    pub od_tone: FloatParam,
+    #[id = "odlvl"]
+    pub od_level: FloatParam,
+    #[id = "choon"]
+    pub chorus_on: BoolParam,
+    #[id = "chorate"]
+    pub chorus_rate: FloatParam,
+    #[id = "chodepth"]
+    pub chorus_depth: FloatParam,
+    #[id = "chomix"]
+    pub chorus_mix: FloatParam,
+    #[id = "dlyon"]
+    pub delay_on: BoolParam,
+    #[id = "dlytime"]
+    pub delay_time: FloatParam,
+    #[id = "dlysync"]
+    pub delay_sync: IntParam,
+    #[id = "dlyfb"]
+    pub delay_feedback: FloatParam,
+    #[id = "dlytone"]
+    pub delay_tone: FloatParam,
+    #[id = "dlymix"]
+    pub delay_mix: FloatParam,
+    #[id = "rvbtype"]
+    pub reverb_type: IntParam,
+    #[id = "rvbmix"]
+    pub reverb_mix: FloatParam,
+    #[id = "rvbtail"]
+    pub reverb_tail: FloatParam,
+
     #[id = "gain"]
     pub gain: FloatParam,
+}
+
+fn db_param(name: &str, default_db: f32, min_db: f32, max_db: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        util::db_to_gain(default_db),
+        FloatRange::Skewed {
+            min: util::db_to_gain(min_db),
+            max: util::db_to_gain(max_db),
+            factor: FloatRange::gain_skew_factor(min_db, max_db),
+        },
+    )
+    .with_unit(" dB")
+    .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
+    .with_string_to_value(formatters::s2v_f32_gain_to_db())
 }
 
 /// 対数のノブ（min … max、中央付近に既定値が来るよう skew を合わせる）
@@ -162,6 +228,7 @@ impl Default for VariableGuitarParams {
             amp_on: BoolParam::new("Amp", true),
             drive: lin_param("Drive", 0.5, 0.0, 1.0, "", 2),
             preamp_stages: IntParam::new("Preamp Stages", 2, IntRange::Linear { min: 1, max: 6 }),
+            cathode_cap: log_param("Cathode Cap", 1.0, 0.1, 100.0, " μF", 2),
             bass: lin_param("Bass", 0.5, 0.0, 1.0, "", 2),
             middle: lin_param("Middle", 0.5, 0.0, 1.0, "", 2),
             treble: lin_param("Treble", 0.5, 0.0, 1.0, "", 2),
@@ -171,6 +238,33 @@ impl Default for VariableGuitarParams {
             speaker_size: log_param("Speaker Size", 12.0, 2.0, 40.0, " in", 1),
             mic_position: lin_param("Mic Position", 0.3, 0.0, 1.0, "", 2),
             mic_distance: log_param("Mic Distance", 0.05, 0.01, 1.0, " m", 3),
+
+            cab_back: lin_param("Cab Back", 0.0, 0.0, 1.0, "", 2),
+            room: lin_param("Room", 0.2, 0.0, 1.0, "", 2),
+
+            comp_on: BoolParam::new("Comp", false),
+            comp_sustain: lin_param("Comp Sustain", 0.5, 0.0, 1.0, "", 2),
+            comp_attack: log_param("Comp Attack", 10.0, 1.0, 100.0, " ms", 1),
+            comp_level: db_param("Comp Level", 0.0, -12.0, 12.0),
+            od_on: BoolParam::new("Overdrive", false),
+            od_drive: lin_param("OD Drive", 0.5, 0.0, 1.0, "", 2),
+            od_tone: lin_param("OD Tone", 0.5, 0.0, 1.0, "", 2),
+            od_level: db_param("OD Level", 0.0, -24.0, 12.0),
+            chorus_on: BoolParam::new("Chorus", false),
+            chorus_rate: log_param("Chorus Rate", 0.8, 0.05, 8.0, " Hz", 2),
+            chorus_depth: lin_param("Chorus Depth", 0.5, 0.0, 1.0, "", 2),
+            chorus_mix: lin_param("Chorus Mix", 0.5, 0.0, 1.0, "", 2),
+            delay_on: BoolParam::new("Delay", false),
+            delay_time: log_param("Delay Time", 375.0, 1.0, 2000.0, " ms", 0),
+            delay_sync: IntParam::new("Delay Sync", 0, IntRange::Linear { min: 0, max: 5 })
+                .with_value_to_string(Arc::new(|v| crate::fx::delay::SYNC_NAMES[v as usize].to_string())),
+            delay_feedback: lin_param("Delay Feedback", 0.35, 0.0, 1.2, "", 2),
+            delay_tone: log_param("Delay Tone", 4000.0, 500.0, 20_000.0, " Hz", 0),
+            delay_mix: lin_param("Delay Mix", 0.25, 0.0, 1.0, "", 2),
+            reverb_type: IntParam::new("Reverb", 0, IntRange::Linear { min: 0, max: 6 })
+                .with_value_to_string(Arc::new(|v| crate::fx::reverb::SpaceKind::ALL[v as usize].name().to_string())),
+            reverb_mix: lin_param("Reverb Mix", 0.25, 0.0, 1.0, "", 2),
+            reverb_tail: log_param("Reverb Tail", 1.0, 0.25, 4.0, "×", 2),
 
             gain: FloatParam::new(
                 "Gain",
@@ -229,6 +323,7 @@ impl VariableGuitarParams {
             amp_on: self.amp_on.value(),
             drive: self.drive.value(),
             preamp_stages: self.preamp_stages.value() as usize,
+            cathode_cap: self.cathode_cap.value() * 1e-6,
             bass: self.bass.value(),
             middle: self.middle.value(),
             treble: self.treble.value(),
@@ -238,6 +333,31 @@ impl VariableGuitarParams {
             speaker_size: self.speaker_size.value(),
             mic_position: self.mic_position.value(),
             mic_distance: self.mic_distance.value(),
+
+            cab_back: self.cab_back.value(),
+            room: self.room.value(),
+
+            comp_on: self.comp_on.value(),
+            comp_sustain: self.comp_sustain.value(),
+            comp_attack: self.comp_attack.value() * 1e-3,
+            comp_level: self.comp_level.value(),
+            od_on: self.od_on.value(),
+            od_drive: self.od_drive.value(),
+            od_tone: self.od_tone.value(),
+            od_level: self.od_level.value(),
+            chorus_on: self.chorus_on.value(),
+            chorus_rate: self.chorus_rate.value(),
+            chorus_depth: self.chorus_depth.value(),
+            chorus_mix: self.chorus_mix.value(),
+            delay_on: self.delay_on.value(),
+            delay_time: self.delay_time.value() * 1e-3,
+            delay_sync: self.delay_sync.value() as u8,
+            delay_feedback: self.delay_feedback.value(),
+            delay_tone: self.delay_tone.value(),
+            delay_mix: self.delay_mix.value(),
+            reverb_type: self.reverb_type.value() as u8,
+            reverb_mix: self.reverb_mix.value(),
+            reverb_tail: self.reverb_tail.value(),
 
             gain: self.gain.smoothed.next_step(samples),
         }

@@ -75,6 +75,8 @@ pub struct Patch {
     /// 1 段目の後ろの可変抵抗の位置（0 … 1、A カーブ）
     pub drive: f32,
     pub preamp_stages: usize,
+    /// 2 段目以降のカソードのパスコン [F]
+    pub cathode_cap: f32,
     pub bass: f32,
     pub middle: f32,
     pub treble: f32,
@@ -88,6 +90,41 @@ pub struct Patch {
     pub mic_position: f32,
     /// [m]
     pub mic_distance: f32,
+    /// 0 = 密閉 … 1 = 開放
+    pub cab_back: f32,
+    /// 部屋の初期反射の量
+    pub room: f32,
+
+    // --- エフェクト（§14）---
+    pub comp_on: bool,
+    pub comp_sustain: f32,
+    /// [s]
+    pub comp_attack: f32,
+    /// [倍]
+    pub comp_level: f32,
+    pub od_on: bool,
+    pub od_drive: f32,
+    pub od_tone: f32,
+    /// [倍]
+    pub od_level: f32,
+    pub chorus_on: bool,
+    /// [Hz]
+    pub chorus_rate: f32,
+    pub chorus_depth: f32,
+    pub chorus_mix: f32,
+    pub delay_on: bool,
+    /// [s]（delay_sync が 0 のとき）
+    pub delay_time: f32,
+    /// fx::delay::SYNC_BEATS の番号（0 = 時間で決める）
+    pub delay_sync: u8,
+    pub delay_feedback: f32,
+    /// 帰還のローパス [Hz]
+    pub delay_tone: f32,
+    pub delay_mix: f32,
+    /// fx::reverb::SpaceKind::ALL の番号（0 = Off）
+    pub reverb_type: u8,
+    pub reverb_mix: f32,
+    pub reverb_tail: f32,
 
     /// 出力の音量 [倍]
     pub gain: f32,
@@ -132,6 +169,7 @@ impl Default for Patch {
             amp_on: true,
             drive: 0.5,
             preamp_stages: 2,
+            cathode_cap: 1e-6,
             bass: 0.5,
             middle: 0.5,
             treble: 0.5,
@@ -141,6 +179,30 @@ impl Default for Patch {
             speaker_size: 12.0,
             mic_position: 0.3,
             mic_distance: 0.05,
+            cab_back: 0.0,
+            room: 0.2,
+
+            comp_on: false,
+            comp_sustain: 0.5,
+            comp_attack: 0.01,
+            comp_level: 1.0,
+            od_on: false,
+            od_drive: 0.5,
+            od_tone: 0.5,
+            od_level: 1.0,
+            chorus_on: false,
+            chorus_rate: 0.8,
+            chorus_depth: 0.5,
+            chorus_mix: 0.5,
+            delay_on: false,
+            delay_time: 0.375,
+            delay_sync: 0,
+            delay_feedback: 0.35,
+            delay_tone: 4000.0,
+            delay_mix: 0.25,
+            reverb_type: 0,
+            reverb_mix: 0.25,
+            reverb_tail: 1.0,
 
             gain: 1.0,
         }
@@ -151,32 +213,24 @@ impl Patch {
     /// 弦のモード（周波数・減衰・ピックアップの重み）に効く値だけを残したもの。
     /// 弦はこれが変わったときだけ係数を計算し直す
     pub fn string_part(&self) -> Self {
-        let d = Self::default();
         Self {
-            strum_spread: d.strum_spread,
-            position_preference: d.position_preference,
-            bend_range: d.bend_range,
-            inductance: d.inductance,
-            cable_capacitance: d.cable_capacitance,
-            amp_on: d.amp_on,
-            drive: d.drive,
-            preamp_stages: d.preamp_stages,
-            bass: d.bass,
-            middle: d.middle,
-            treble: d.treble,
-            stack_type: d.stack_type,
-            master: d.master,
-            sag: d.sag,
-            speaker_size: d.speaker_size,
-            mic_position: d.mic_position,
-            mic_distance: d.mic_distance,
-            gain: d.gain,
-            // 駒のモビリティは弦の損失（共振から外れた抵抗分）に効くので残す
-            body_density: d.body_density,
-            body_mass: d.body_mass,
-            neck_stiffness: d.neck_stiffness,
-            neck_mass: d.neck_mass,
-            ..*self
+            gauge: self.gauge,
+            gauge_tracking: self.gauge_tracking,
+            core_ratio: self.core_ratio,
+            scale: self.scale,
+            density: self.density,
+            youngs: self.youngs,
+            internal_loss: self.internal_loss,
+            // 駒の抵抗分は弦の損失に効く
+            bridge_mobility: self.bridge_mobility,
+            bridge_pos: self.bridge_pos,
+            neck_pos: self.neck_pos,
+            pickup_mix: self.pickup_mix,
+            coil_spacing: self.coil_spacing,
+            aperture: self.aperture,
+            polar: self.polar,
+            release: self.release,
+            ..Self::default()
         }
     }
 

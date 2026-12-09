@@ -23,8 +23,13 @@ const V_MIN: f32 = -24.0;
 const V_MAX: f32 = 24.0;
 const POINTS: usize = 2049;
 
-/// 12AX7 の小信号の増幅率（この負荷のとき、およそ）と、ミラー効果で効く容量 [F]
+/// 12AX7 の小信号の増幅率（この負荷のとき、およそ）
 pub const GAIN: f32 = 60.0;
+/// カソード抵抗にパスコンがないときの増幅率 μRa / (Ra + rp + (μ+1)Rk)
+pub const GAIN_UNBYPASSED: f32 = 32.0;
+/// パスコンから見た抵抗 Rk ∥ (rp + Ra)/(μ+1) [Ω]
+pub const CATHODE_R: f32 = 780.0;
+/// ミラー効果で効く容量 [F]
 pub const MILLER_CAPACITANCE: f32 = 1.7e-12 * (1.0 + GAIN) + 1.6e-12;
 
 /// プレート電流 [A]
@@ -53,6 +58,8 @@ fn plate_voltage(vg: f64) -> f64 {
 
 pub struct TriodeTable {
     table: Box<[f32; POINTS]>,
+    /// 動作点のグリッド電圧 [V]（負）。入力の交流がこれを打ち消すとグリッド電流が流れ始める
+    pub bias: f32,
 }
 
 impl Default for TriodeTable {
@@ -81,7 +88,7 @@ impl TriodeTable {
             // 段は反転するが、聴感には関係ないので符号を戻しておく
             *v = (vp0 - plate_voltage(vg)) as f32;
         }
-        Self { table }
+        Self { table, bias: bias as f32 }
     }
 
     /// グリッドに入る交流 [V] → プレートの交流 [V]

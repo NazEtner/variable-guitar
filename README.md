@@ -12,7 +12,9 @@
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
-  スピーカーの共振と分割振動、マイクの位置と距離。`Amp` を切れば DI のまま出る
+  グリッド電流のブロッキングとカソードのパスコン、コーンの円板モードとセンターキャップ、
+  密閉 ↔ 開放の箱、マイクの位置と距離、部屋の初期反射（ここからステレオ）。`Amp` を切れば DI のまま出る
+- エフェクト（§14）: Compressor、Overdrive（Tube Screamer 型）、Chorus、Delay（テンポ同期）、Reverb（Spring ほか 6 種）
 
 ## 使い方
 
@@ -20,8 +22,9 @@
 # WAV に書き出す（パラメータは Patch のフィールド名で上書きできる）
 cargo run --release --example render -- renders/demo.wav demo
 cargo run --release --example render -- renders/neck.wav demo pickup_mix=1
-cargo run --release --example render -- renders/lead.wav demo drive=0.8 preamp_stages=3 stack_type=1 master=0.6
+cargo run --release --example render -- renders/lead.wav demo od=1 od_drive=0.3 od_level=2 drive=0.7 stack_type=1 master=0.6
 cargo run --release --example render -- renders/di.wav demo amp=0
+cargo run --release --example render -- renders/fx.wav demo od=1 delay=1 delay_sync=3 reverb=1   # エフェクト
 cargo run --release --example render -- renders/a2.wav note 45 0.8 6
 cargo run --release --example render -- renders/fret7.wav note 52 0.8 6 string=5   # 弦を指定
 

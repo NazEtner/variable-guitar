@@ -2,6 +2,7 @@
 
 use crate::amp::Amp;
 use crate::body::Body;
+use crate::fx::{chorus::Chorus, comp::Compressor, delay, delay::Delay, overdrive::Overdrive, reverb};
 use crate::patch::Patch;
 use crate::perform::Fingering;
 use crate::physics::NUM_STRINGS;
@@ -43,6 +44,14 @@ pub struct Engine {
     rlc: Rlc,
     dc: DcBlocker,
     amp: Amp,
+    comp: Compressor,
+    od: Overdrive,
+    chorus: Chorus,
+    delay: Delay,
+    reverb: reverb::Reverb,
+    /// ホストのテンポ [BPM]（ディレイの音価に使う）
+    tempo: f32,
+    right: [f32; BLOCK],
     /// 直前の render で受け取ったパラメータ（ノートオンのときに使う）
     patch: Patch,
     buf: [f32; BLOCK],
@@ -65,6 +74,13 @@ impl Engine {
             rlc: Rlc::default(),
             dc,
             amp: Amp::new(fs),
+            comp: Compressor::default(),
+            od: Overdrive::default(),
+            chorus: Chorus::new(fs),
+            delay: Delay::new(fs),
+            reverb: reverb::Reverb::new(fs),
+            tempo: 120.0,
+            right: [0.0; BLOCK],
             patch: Patch::default(),
             buf: [0.0; BLOCK],
         }
@@ -140,6 +156,12 @@ impl Engine {
         }
     }
 
+    pub fn set_tempo(&mut self, bpm: f32) {
+        if bpm.is_finite() && bpm > 0.0 {
+            self.tempo = bpm;
+        }
+    }
+
     /// −1 … 1（ベンドの幅は Patch::bend_range）
     pub fn set_pitch_bend(&mut self, value: f32) {
         self.bend = value.clamp(-1.0, 1.0);
@@ -163,6 +185,11 @@ impl Engine {
         self.rlc.reset();
         self.dc.reset();
         self.amp.reset();
+        self.comp.reset();
+        self.od.reset();
+        self.chorus.reset();
+        self.delay.reset();
+        self.reverb.reset();
         self.body.reset();
         self.bend = 0.0;
     }
@@ -203,7 +230,7 @@ impl Engine {
         }
     }
 
-    /// モノラルの出力（アンプを切っていれば DI）を両チャンネルに書く
+    /// ステレオの出力を書く（アンプもエフェクトも切っていれば、両チャンネルとも DI）
     pub fn render(&mut self, patch: &Patch, left: &mut [f32], right: &mut [f32]) {
         self.patch = *patch;
         self.rlc.update(patch, self.fs);
@@ -234,16 +261,38 @@ impl Engine {
             } else {
                 self.buf[..len].fill(0.0);
             }
+            let fs = self.fs;
             let buf = &mut self.buf[..len];
+            let rbuf = &mut self.right[..len];
             for x in buf.iter_mut() {
                 *x = self.dc.process(self.rlc.process(*x)) * OUTPUT_SCALE;
             }
-            if patch.amp_on {
-                self.amp.process(patch, buf);
+            // ペダル（モノラル）→ アンプとキャビネット（ここからステレオ）→ 空間系
+            if patch.comp_on {
+                self.comp.process(buf, patch.comp_sustain, patch.comp_attack, patch.comp_level, fs);
             }
-            for (i, x) in buf.iter().enumerate() {
-                left[start + i] = x * patch.gain;
-                right[start + i] = x * patch.gain;
+            if patch.od_on {
+                self.od.process(buf, patch.od_drive, patch.od_tone, patch.od_level, fs);
+            }
+            if patch.amp_on {
+                self.amp.process(patch, buf, rbuf);
+            } else {
+                rbuf.copy_from_slice(buf);
+            }
+            if patch.chorus_on {
+                self.chorus.process(buf, rbuf, patch.chorus_rate, patch.chorus_depth, patch.chorus_mix, fs);
+            }
+            if patch.delay_on {
+                let beats = delay::SYNC_BEATS[(patch.delay_sync as usize).min(delay::SYNC_BEATS.len() - 1)];
+                let time = if beats > 0.0 { beats * 60.0 / self.tempo } else { patch.delay_time };
+                self.delay.process(buf, rbuf, time, patch.delay_feedback, patch.delay_tone, patch.delay_mix, fs);
+            }
+            let kind = reverb::SpaceKind::ALL[(patch.reverb_type as usize).min(reverb::SpaceKind::ALL.len() - 1)];
+            self.reverb.configure(kind, patch.reverb_tail);
+            self.reverb.process(buf, rbuf, patch.reverb_mix);
+            for i in 0..len {
+                left[start + i] = buf[i] * patch.gain;
+                right[start + i] = rbuf[i] * patch.gain;
             }
             self.clock += len as u64;
             start += len;

@@ -8,7 +8,7 @@
 //! ```text
 //! ```
 //! 48 kHz・16 bit・ステレオ。パラメータは既定値（Patch::default）で、
-//! `pickup_mix=1` や `amp=0`（DI のまま）のように末尾で上書きできる（名前は Patch のフィールド名、単位も Patch と同じ SI）。
+//! `pickup_mix=1` や `amp=0`（DI のまま）、`od=1 reverb=1`（エフェクトを入れる。reverb は 1 = Spring … 6 = Church）のように末尾で上書きできる（名前は Patch のフィールド名、単位も Patch と同じ SI）。
 
 use std::io::Write;
 
@@ -133,6 +133,7 @@ fn main() {
             "amp" => p.amp_on = v != 0.0,
             "drive" => p.drive = v,
             "preamp_stages" => p.preamp_stages = v as usize,
+            "cathode_cap" => p.cathode_cap = v,
             "bass" => p.bass = v,
             "middle" => p.middle = v,
             "treble" => p.treble = v,
@@ -142,6 +143,29 @@ fn main() {
             "speaker_size" => p.speaker_size = v,
             "mic_position" => p.mic_position = v,
             "mic_distance" => p.mic_distance = v,
+            "cab_back" => p.cab_back = v,
+            "room" => p.room = v,
+            "comp" => p.comp_on = v != 0.0,
+            "comp_sustain" => p.comp_sustain = v,
+            "comp_attack" => p.comp_attack = v,
+            "comp_level" => p.comp_level = v,
+            "od" => p.od_on = v != 0.0,
+            "od_drive" => p.od_drive = v,
+            "od_tone" => p.od_tone = v,
+            "od_level" => p.od_level = v,
+            "chorus" => p.chorus_on = v != 0.0,
+            "chorus_rate" => p.chorus_rate = v,
+            "chorus_depth" => p.chorus_depth = v,
+            "chorus_mix" => p.chorus_mix = v,
+            "delay" => p.delay_on = v != 0.0,
+            "delay_time" => p.delay_time = v,
+            "delay_sync" => p.delay_sync = v as u8,
+            "delay_feedback" => p.delay_feedback = v,
+            "delay_tone" => p.delay_tone = v,
+            "delay_mix" => p.delay_mix = v,
+            "reverb" => p.reverb_type = v as u8,
+            "reverb_mix" => p.reverb_mix = v,
+            "reverb_tail" => p.reverb_tail = v,
             "gain" => p.gain = v,
             "string" => string = Some(v as usize - 1),
             _ => panic!("unknown parameter {k}"),
@@ -161,6 +185,8 @@ fn main() {
     let mut left = vec![0.0f32; n];
     let mut right = vec![0.0f32; n];
     let mut e = Engine::new(FS);
+    // デモは 100 BPM（ディレイの音価に使う）
+    e.set_tempo(100.0);
     {
         // ノートオンで使うパラメータを先に渡しておく
         let (mut l, mut r) = ([0.0f32; 32], [0.0f32; 32]);
@@ -188,8 +214,8 @@ fn main() {
     }
     let elapsed = started.elapsed().as_secs_f32();
 
-    let peak = left.iter().fold(0f32, |m, x| m.max(x.abs()));
-    let rms = (left.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+    let peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
+    let rms = (left.iter().chain(&right).map(|x| x * x).sum::<f32>() / (2 * n) as f32).sqrt();
     eprintln!(
         "{:.1} s rendered in {:.2} s ({:.0}x realtime), peak {:.1} dBFS, rms {:.1} dBFS{}",
         secs,
@@ -197,7 +223,7 @@ fn main() {
         secs / elapsed,
         20.0 * peak.log10(),
         20.0 * rms.log10(),
-        if left.iter().any(|x| !x.is_finite()) { ", NON-FINITE!" } else { "" }
+        if left.iter().chain(&right).any(|x| !x.is_finite()) { ", NON-FINITE!" } else { "" }
     );
 
     let mut f = std::io::BufWriter::new(std::fs::File::create(&a[1]).expect("create"));

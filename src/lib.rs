@@ -10,6 +10,7 @@
 pub mod amp;
 pub mod body;
 pub mod engine;
+pub mod fx;
 pub mod excite;
 pub mod params;
 pub mod patch;
@@ -45,13 +46,10 @@ impl Default for VariableGuitar {
 }
 
 impl VariableGuitar {
-    /// 内蔵アンプのオーバーサンプリングの分の遅延（DAW に補償してもらう）
+    /// 内蔵アンプとオーバードライブのオーバーサンプリングの分の遅延（DAW に補償してもらう）
     fn amp_latency(&self) -> u32 {
-        if self.params.amp_on.value() {
-            amp::oversample::LATENCY
-        } else {
-            0
-        }
+        let on = |b: bool| if b { amp::oversample::LATENCY } else { 0 };
+        on(self.params.amp_on.value()) + on(self.params.od_on.value())
     }
 
     fn handle_event(&mut self, event: NoteEvent<()>) {
@@ -124,6 +122,10 @@ impl Plugin for VariableGuitar {
         if latency != self.latency {
             self.latency = latency;
             context.set_latency_samples(latency);
+        }
+
+        if let Some(bpm) = context.transport().tempo {
+            self.engine.set_tempo(bpm as f32);
         }
 
         let num_samples = buffer.samples();
