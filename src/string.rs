@@ -6,6 +6,18 @@
 //!
 //! 弦長（押弦）や素材のノブが変わったら、ブロックの頭で周波数・減衰・重みを差し替える。
 //! 状態 z はそのまま残るので、鳴っている最中に動かしても波形は途切れない。
+//!
+//! 両端は駒とナット（フレット）で、どちらも少し動く（body.rs）。弦は端に力
+//! F = T·∂y/∂x を返し、端が動いた分はモードへの強制として受け取る:
+//!
+//! ```text
+//! y = w_b (1 − x/l) + w_n x/l + Σ q_n sin(k_n x)   （x は駒から、k_n = nπ/l）
+//! q̈_n = … − (2/(nπ)) (ẅ_b + (−1)^{n+1} ẅ_n)
+//! ```
+//!
+//! 端の速度の変化 Δẇ はモードの速度に足す。Δẇ は弦の力に、弦の力は Δẇ に即座に効くので、
+//! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力と出力をどれだけ動かすかの係数
+//! （`Coupling`）をブロックごとに渡し、解いた Δẇ は次のサンプルの頭でモードに足す。
 
 use std::f32::consts::TAU;
 
@@ -18,10 +30,9 @@ pub const MAX_MODES: usize = 256;
 /// ナイキストの手前でモードをミュートする（DESIGN §1: 0.45·fs、上限 18 kHz）
 const MAX_FREQ_RATIO: f32 = 0.45;
 const MAX_FREQ: f32 = 18_000.0;
-/// 水平偏波は断面のわずかな非対称と駒の支え方の違いで少しずれ、少し長く鳴る。
-/// 2 偏波の結合（§8.1）を入れるまでの、うなりと二段減衰の素
-const HORIZONTAL_DETUNE: f32 = 4e-4;
-const HORIZONTAL_DECAY: f32 = 0.8;
+/// 共振から外れたところの駒の抵抗分（Bridge Mobility に対する割合）。
+/// 時間領域で持つボディのモード（body.rs）の外にある、たくさんのモードの損失をまとめたもの
+const RESIDUAL_MOBILITY: f32 = 0.3;
 /// ピックが当たると、まず今の振動がほぼ止まる（§4。接触モデルが入るまでの近似）
 const REPLUCK_DAMP: f32 = 0.15;
 /// これより小さい出力しか出さないモードは計算を省く
@@ -40,6 +51,19 @@ struct Inputs {
     fs: f32,
 }
 
+/// Δẇ（駒側 b・ナット側 n）が、そのサンプルの端の力と出力をどれだけ動かすか（偏波ごと）
+#[derive(Clone, Copy, Default)]
+pub struct Coupling {
+    /// 駒の力 / Δẇ_b, 駒の力 / Δẇ_n, ナットの力 / Δẇ_b, ナットの力 / Δẇ_n
+    pub bb: [f32; POLS],
+    pub bn: [f32; POLS],
+    pub nb: [f32; POLS],
+    pub nn: [f32; POLS],
+    /// 出力 / Δẇ_b, 出力 / Δẇ_n
+    pub ob: [f32; POLS],
+    pub on: [f32; POLS],
+}
+
 pub struct GuitarString {
     idx: usize,
     zr: [[f32; MAX_MODES]; POLS],
@@ -49,6 +73,15 @@ pub struct GuitarString {
     omega: [[f32; MAX_MODES]; POLS],
     /// 出力への重み（ピックアップ × 角周波数 × 偏波の感度）
     w: [[f32; MAX_MODES]; POLS],
+    /// 端の速度の変化 → Im z（駒側・ナット側）: 2/(nπ ω_n)、ナット側は (−1)^{n+1} を掛ける
+    cb: [[f32; MAX_MODES]; POLS],
+    cn: [[f32; MAX_MODES]; POLS],
+    /// Re z → 端の力: T k_n、ナット側は T k_n (−1)^{n+1}
+    kb: [f32; MAX_MODES],
+    kn: [f32; MAX_MODES],
+    /// まだモードに足していない Δẇ（[偏波] の駒側, ナット側）
+    pending_b: [f32; POLS],
+    pending_n: [f32; POLS],
     /// 垂直偏波の周波数 [Hz]（弾くときのスペクトルに使う）
     freq: [f32; MAX_MODES],
     /// ナイキストより下にあるモードの数
@@ -72,6 +105,12 @@ impl GuitarString {
             pi: [[0.0; MAX_MODES]; POLS],
             omega: [[0.0; MAX_MODES]; POLS],
             w: [[0.0; MAX_MODES]; POLS],
+            cb: [[0.0; MAX_MODES]; POLS],
+            cn: [[0.0; MAX_MODES]; POLS],
+            kb: [0.0; MAX_MODES],
+            kn: [0.0; MAX_MODES],
+            pending_b: [0.0; POLS],
+            pending_n: [0.0; POLS],
             freq: [0.0; MAX_MODES],
             n_modes: 0,
             n_live: 0,
@@ -80,6 +119,10 @@ impl GuitarString {
             fret: 0,
             released: true,
         }
+    }
+
+    pub fn fret(&self) -> u8 {
+        self.fret
     }
 
     pub fn open_note(&self) -> u8 {
@@ -138,6 +181,9 @@ impl GuitarString {
         let b = s.b_open * (p.scale / l).powi(2) / (bend_ratio * bend_ratio);
         let fretted = self.fret > 0;
         let release_rate = if self.released { 6.91 / p.release.max(1e-3) } else { 0.0 };
+        let tension = s.tension * bend_ratio * bend_ratio;
+        // 端の抵抗分による減衰 σ = (T/l)·Re Y（どの部分音にも同じだけ効く）
+        let residual = tension / l * p.bridge_mobility * RESIDUAL_MOBILITY;
 
         let f_max = (MAX_FREQ_RATIO * fs).min(MAX_FREQ);
         let mut n_modes = 0;
@@ -149,21 +195,24 @@ impl GuitarString {
             }
             n_modes = n;
             self.freq[k] = f;
-            let sigma = physics::decay_rate(p, &s, self.idx, n, f, fretted);
+            let sigma = physics::decay_rate(p, &s, self.idx, n, f, fretted) + residual;
+            let kn = n as f32 * std::f32::consts::PI / l;
+            let sign = if n % 2 == 1 { 1.0 } else { -1.0 };
+            self.kb[k] = tension * kn;
+            self.kn[k] = tension * kn * sign;
             // 指で止めると高い部分音ほど早く消える
             let release = release_rate * (1.0 + f / 2000.0);
             let weight = pickup::mixed_weight(p, l, n);
             for pol in 0..POLS {
-                let (detune, decay, sens) = if pol == 0 {
-                    (1.0, 1.0, 1.0)
-                } else {
-                    (1.0 + HORIZONTAL_DETUNE, HORIZONTAL_DECAY, p.polar)
-                };
-                let omega = TAU * f * detune / fs;
-                let r = (-(sigma * decay + release) / fs).exp();
+                let sens = if pol == 0 { 1.0 } else { p.polar };
+                let omega = TAU * f / fs;
+                let r = (-(sigma + release) / fs).exp();
                 self.set_mode(pol, k, omega, r);
                 // 出力は速度 = −ω·Im z。単位をそろえるため kHz で掛ける
-                self.w[pol][k] = -weight * sens * f * detune * 1e-3;
+                self.w[pol][k] = -weight * sens * f * 1e-3;
+                let c = 2.0 / (n as f32 * std::f32::consts::PI * TAU * f);
+                self.cb[pol][k] = c;
+                self.cn[pol][k] = c * sign;
             }
         }
         // ナイキストを超えたモードは消す
@@ -208,29 +257,96 @@ impl GuitarString {
         self.n_live = self.n_modes;
     }
 
-    /// `out` に出力を足す
-    pub fn process(&mut self, out: &mut [f32]) {
+    /// 1 サンプル進める（前のサンプルで解いた Δẇ を足してから回す）。
+    /// 返り値は Δẇ を足す前の（出力, 駒にかかる力, ナットにかかる力）。
+    /// このサンプルで解く Δẇ の分は `Coupling` の係数で body.rs が足す
+    #[inline]
+    pub fn step(&mut self) -> (f32, [f32; POLS], [f32; POLS]) {
         let n = self.n_live;
+        let mut out = 0.0;
+        let mut fb = [0.0; POLS];
+        let mut fnut = [0.0; POLS];
         if n == 0 {
-            return;
+            return (out, fb, fnut);
         }
-        for y in out.iter_mut() {
-            let mut acc = 0.0;
-            for pol in 0..POLS {
-                let zr = &mut self.zr[pol][..n];
-                let zi = &mut self.zi[pol][..n];
-                let pr = &self.pr[pol][..n];
-                let pi = &self.pi[pol][..n];
-                let w = &self.w[pol][..n];
-                for k in 0..n {
-                    let (a, b) = (zr[k], zi[k]);
-                    zr[k] = pr[k] * a - pi[k] * b;
-                    zi[k] = pr[k] * b + pi[k] * a;
-                    acc += w[k] * zi[k];
-                }
+        for pol in 0..POLS {
+            let zr = &mut self.zr[pol][..n];
+            let zi = &mut self.zi[pol][..n];
+            let pr = &self.pr[pol][..n];
+            let pi = &self.pi[pol][..n];
+            let w = &self.w[pol][..n];
+            let cb = &self.cb[pol][..n];
+            let cn = &self.cn[pol][..n];
+            let kb = &self.kb[..n];
+            let kn = &self.kn[..n];
+            let (db, dn) = (self.pending_b[pol], self.pending_n[pol]);
+            let (mut acc, mut ab, mut an) = (0.0, 0.0, 0.0);
+            for k in 0..n {
+                // 前のサンプルの回転のあとに Δẇ を足していたことにする
+                let d = cb[k] * db + cn[k] * dn;
+                let a = zr[k] - pi[k] * d;
+                let b = zi[k] + pr[k] * d;
+                let (ra, rb) = (pr[k] * a - pi[k] * b, pr[k] * b + pi[k] * a);
+                zr[k] = ra;
+                zi[k] = rb;
+                acc += w[k] * rb;
+                ab += kb[k] * ra;
+                an += kn[k] * ra;
             }
-            *y += acc;
+            out += acc;
+            fb[pol] = ab;
+            fnut[pol] = an;
         }
+        (out, fb, fnut)
+    }
+
+    /// このサンプルで解けた Δẇ を受け取る（次の `step` の頭でモードに足す）
+    #[inline]
+    pub fn set_pending(&mut self, dvb: [f32; POLS], dvn: [f32; POLS]) {
+        self.pending_b = dvb;
+        self.pending_n = dvn;
+    }
+
+    /// まだ足していない Δẇ をモードに足す（係数を変える前、弾く前、ブロックの終わり）
+    pub fn flush(&mut self) {
+        let n = self.n_live;
+        for pol in 0..POLS {
+            let (db, dn) = (self.pending_b[pol], self.pending_n[pol]);
+            if db == 0.0 && dn == 0.0 {
+                continue;
+            }
+            for k in 0..n {
+                let d = self.cb[pol][k] * db + self.cn[pol][k] * dn;
+                self.zr[pol][k] -= self.pi[pol][k] * d;
+                self.zi[pol][k] += self.pr[pol][k] * d;
+            }
+        }
+        self.pending_b = [0.0; POLS];
+        self.pending_n = [0.0; POLS];
+    }
+
+    /// Δẇ が端の力と出力をどれだけ動かすか（今の係数と、計算しているモードの範囲で）
+    pub fn coupling(&self) -> Coupling {
+        let mut c = Coupling::default();
+        for pol in 0..POLS {
+            for k in 0..self.n_live {
+                // Δẇ で Re z が −pi·c·Δẇ、Im z が pr·c·Δẇ 動く
+                let (pr, pi) = (self.pr[pol][k], self.pi[pol][k]);
+                let (cb, cn) = (self.cb[pol][k], self.cn[pol][k]);
+                c.bb[pol] -= self.kb[k] * pi * cb;
+                c.bn[pol] -= self.kb[k] * pi * cn;
+                c.nb[pol] -= self.kn[k] * pi * cb;
+                c.nn[pol] -= self.kn[k] * pi * cn;
+                c.ob[pol] += self.w[pol][k] * pr * cb;
+                c.on[pol] += self.w[pol][k] * pr * cn;
+            }
+        }
+        c
+    }
+
+    /// ブロックの終わりに呼ぶ。消えたモードを計算から外す
+    pub fn end_block(&mut self) {
+        self.flush();
         self.n_live = self.live_modes();
     }
 
@@ -267,7 +383,10 @@ mod tests {
         let mut out = vec![0.0f32; fs as usize];
         for chunk in out.chunks_mut(32) {
             s.update(&p, 0.0, fs);
-            s.process(chunk);
+            for y in chunk.iter_mut() {
+                *y = s.step().0;
+            }
+            s.end_block();
         }
         assert!(out.iter().all(|x| x.is_finite()));
         // 0.5 s 以降で正に横切る回数から基本周波数を数える（高調波があっても A2 付近になるはず）

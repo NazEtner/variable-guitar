@@ -20,6 +20,18 @@ pub struct Patch {
     /// 内部損失（0.1 = 鋼）
     pub internal_loss: f32,
 
+    // --- 駒・ボディ・ネック（§3, §6, §8.1, §8.2）---
+    /// 共振から外れたところでの駒のモビリティ [s/kg]
+    pub bridge_mobility: f32,
+    /// ボディの密度 [kg/m³]
+    pub body_density: f32,
+    /// ボディの質量の倍率
+    pub body_mass: f32,
+    /// ネックのヤング率 [Pa]
+    pub neck_stiffness: f32,
+    /// ネックの質量の倍率
+    pub neck_mass: f32,
+
     // --- ピック（§4）---
     /// ピックの剛性 [N/m]
     pub pick_stiffness: f32,
@@ -92,6 +104,12 @@ impl Default for Patch {
             youngs: 200e9,
             internal_loss: 0.1,
 
+            bridge_mobility: 1e-4,
+            body_density: 500.0,
+            body_mass: 1.0,
+            neck_stiffness: 12e9,
+            neck_mass: 1.0,
+
             pick_stiffness: 2e4,
             pick_edge: 2e-3,
             pluck_pos: 0.12,
@@ -153,7 +171,26 @@ impl Patch {
             mic_position: d.mic_position,
             mic_distance: d.mic_distance,
             gain: d.gain,
+            // 駒のモビリティは弦の損失（共振から外れた抵抗分）に効くので残す
+            body_density: d.body_density,
+            body_mass: d.body_mass,
+            neck_stiffness: d.neck_stiffness,
+            neck_mass: d.neck_mass,
             ..*self
+        }
+    }
+
+    /// 駒とネックのモードに効く値だけを残したもの
+    pub fn body_part(&self) -> Self {
+        let d = Self::default();
+        Self {
+            scale: self.scale,
+            bridge_mobility: self.bridge_mobility,
+            body_density: self.body_density,
+            body_mass: self.body_mass,
+            neck_stiffness: self.neck_stiffness,
+            neck_mass: self.neck_mass,
+            ..d
         }
     }
 }

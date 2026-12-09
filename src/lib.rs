@@ -8,6 +8,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod amp;
+pub mod body;
 pub mod engine;
 pub mod excite;
 pub mod params;

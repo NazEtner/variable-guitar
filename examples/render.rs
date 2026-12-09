@@ -4,6 +4,9 @@
 //! cargo run --release --example render -- <出力.wav> demo [名前=値 ...]
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
+//! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
+//! ```text
+//! ```
 //! 48 kHz・16 bit・ステレオ。パラメータは既定値（Patch::default）で、
 //! `pickup_mix=1` や `amp=0`（DI のまま）のように末尾で上書きできる（名前は Patch のフィールド名、単位も Patch と同じ SI）。
 
@@ -94,6 +97,7 @@ fn main() {
     };
 
     let mut patch = Patch::default();
+    let mut string = None;
     for kv in a.iter().skip(rest) {
         let (k, v) = kv.split_once('=').expect("name=value");
         let v: f32 = v.parse().expect("value");
@@ -106,6 +110,11 @@ fn main() {
             "density" => p.density = v,
             "youngs" => p.youngs = v,
             "internal_loss" => p.internal_loss = v,
+            "bridge_mobility" => p.bridge_mobility = v,
+            "body_density" => p.body_density = v,
+            "body_mass" => p.body_mass = v,
+            "neck_stiffness" => p.neck_stiffness = v,
+            "neck_mass" => p.neck_mass = v,
             "pick_stiffness" => p.pick_stiffness = v,
             "pick_edge" => p.pick_edge = v,
             "pluck_pos" => p.pluck_pos = v,
@@ -134,6 +143,7 @@ fn main() {
             "mic_position" => p.mic_position = v,
             "mic_distance" => p.mic_distance = v,
             "gain" => p.gain = v,
+            "string" => string = Some(v as usize - 1),
             _ => panic!("unknown parameter {k}"),
         }
     }
@@ -163,7 +173,7 @@ fn main() {
         while next < timeline.len() && timeline[next].0 <= i {
             let (_, on, note, v) = timeline[next];
             if on {
-                e.note_on(note, v);
+                e.note_on_string(note, v, string);
             } else {
                 e.note_off(note);
             }

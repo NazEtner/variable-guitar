@@ -1,6 +1,7 @@
 //! 6 本の弦、運指、ストローク、ピックアップの回路をまとめて鳴らす。
 
 use crate::amp::Amp;
+use crate::body::Body;
 use crate::patch::Patch;
 use crate::perform::Fingering;
 use crate::physics::NUM_STRINGS;
@@ -38,6 +39,7 @@ pub struct Engine {
     clock: u64,
     /// ピッチベンド（−1 … 1）
     bend: f32,
+    body: Body,
     rlc: Rlc,
     dc: DcBlocker,
     amp: Amp,
@@ -59,6 +61,7 @@ impl Engine {
             chord_start: 0,
             clock: 0,
             bend: 0.0,
+            body: Body::new(),
             rlc: Rlc::default(),
             dc,
             amp: Amp::new(fs),
@@ -68,11 +71,22 @@ impl Engine {
     }
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
+        self.note_on_string(note, velocity, None);
+    }
+
+    /// 弦を指定して弾く（0 = 1 弦。None なら運指で決める）。その弦で出せない音なら鳴らさない
+    pub fn note_on_string(&mut self, note: u8, velocity: f32, string: Option<usize>) {
         // 同じノートがすでに押さえられていれば、その弦で弾き直す
         let existing = (0..NUM_STRINGS).find(|&s| self.held[s] == Some(note));
-        let (s, fret) = match existing {
-            Some(s) => (s, note - self.strings[s].open_note()),
-            None => {
+        let (s, fret) = match (string, existing) {
+            (Some(s), _) if s < NUM_STRINGS => {
+                match note.checked_sub(self.strings[s].open_note()) {
+                    Some(f) if f <= crate::perform::MAX_FRET => (s, f),
+                    _ => return,
+                }
+            }
+            (_, Some(s)) => (s, note - self.strings[s].open_note()),
+            _ => {
                 let busy = std::array::from_fn(|s| self.held[s].is_some());
                 match self.fingering.choose(note, &busy, self.patch.position_preference) {
                     Some(c) => c,
@@ -149,6 +163,7 @@ impl Engine {
         self.rlc.reset();
         self.dc.reset();
         self.amp.reset();
+        self.body.reset();
         self.bend = 0.0;
     }
 
@@ -161,6 +176,33 @@ impl Engine {
         self.held
     }
 
+    /// 弦と駒・ネックを 1 サンプルずつ結合して進め、`buf[..len]` に弦の出力を書く
+    fn render_strings(&mut self, len: usize) {
+        self.body.prepare(std::array::from_fn(|s| self.strings[s].coupling()));
+        // 弦と駒・ネックを 1 サンプルずつ結合して進める
+        let mut fb = [[0.0; 2]; NUM_STRINGS];
+        let mut fnut = [[0.0; 2]; NUM_STRINGS];
+        let mut dvb = [[0.0; 2]; NUM_STRINGS];
+        let mut dvn = [[0.0; 2]; NUM_STRINGS];
+        for y in self.buf[..len].iter_mut() {
+            let mut acc = 0.0;
+            for s in 0..NUM_STRINGS {
+                let (out, b, n) = self.strings[s].step();
+                acc += out;
+                fb[s] = b;
+                fnut[s] = n;
+            }
+            self.body.step(&fb, &fnut, &mut dvb, &mut dvn);
+            for s in 0..NUM_STRINGS {
+                self.strings[s].set_pending(dvb[s], dvn[s]);
+            }
+            *y = acc + self.body.output_correction(&dvb, &dvn);
+        }
+        for s in self.strings.iter_mut() {
+            s.end_block();
+        }
+    }
+
     /// モノラルの出力（アンプを切っていれば DI）を両チャンネルに書く
     pub fn render(&mut self, patch: &Patch, left: &mut [f32], right: &mut [f32]) {
         self.patch = *patch;
@@ -169,8 +211,6 @@ impl Engine {
         let mut start = 0;
         while start < left.len() {
             let len = BLOCK.min(left.len() - start);
-            let buf = &mut self.buf[..len];
-            buf.fill(0.0);
 
             for s in 0..NUM_STRINGS {
                 let string = &mut self.strings[s];
@@ -183,9 +223,18 @@ impl Engine {
                     }
                     _ => string.update(patch, bend, self.fs),
                 }
-                string.process(buf);
             }
+            let frets = std::array::from_fn(|s| self.strings[s].fret());
+            self.body.update(patch, frets, self.fs);
 
+            // 何も鳴っていなければ（DAW で止まっているあいだ）弦とボディの計算を省く
+            let idle = self.strings.iter().all(|s| !s.is_sounding()) && self.body.is_quiet();
+            if !idle {
+                self.render_strings(len);
+            } else {
+                self.buf[..len].fill(0.0);
+            }
+            let buf = &mut self.buf[..len];
             for x in buf.iter_mut() {
                 *x = self.dc.process(self.rlc.process(*x)) * OUTPUT_SCALE;
             }
@@ -199,5 +248,43 @@ impl Engine {
             self.clock += len as u64;
             start += len;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn energy(e: &mut Engine, p: &Patch, secs: f32) -> f32 {
+        let n = (secs * 48_000.0) as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        e.render(p, &mut l, &mut r);
+        l.iter().map(|x| x * x).sum::<f32>() / n as f32
+    }
+
+    #[test]
+    fn heavy_coupling_stays_finite_and_drains_faster() {
+        let mut tail = [0.0; 2];
+        for (i, mobility) in [1e-4, 1e-1].into_iter().enumerate() {
+            let p = Patch { bridge_mobility: mobility, amp_on: false, ..Patch::default() };
+            let mut e = Engine::new(48_000.0);
+            energy(&mut e, &p, 0.01);
+            for note in [40, 45, 50, 55, 59, 64] {
+                e.note_on(note, 1.0);
+            }
+            let head = energy(&mut e, &p, 0.5);
+            energy(&mut e, &p, 2.0);
+            tail[i] = energy(&mut e, &p, 0.5) / head;
+            assert!(tail[i].is_finite() && tail[i] < 1.0, "mobility {mobility}: {}", tail[i]);
+        }
+        // 駒が動きやすいほど弦のエネルギーが早く抜ける
+        assert!(tail[1] < tail[0] * 0.5, "{tail:?}");
+    }
+
+    #[test]
+    fn idle_engine_outputs_silence() {
+        let p = Patch::default();
+        let mut e = Engine::new(48_000.0);
+        assert_eq!(energy(&mut e, &p, 0.1), 0.0);
     }
 }

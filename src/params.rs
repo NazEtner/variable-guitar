@@ -1,6 +1,8 @@
 //! ホストに見せるパラメータ（docs/DESIGN.md §2, §4, §5, §6, §7 のノブのうち、今効くもの）。
 //! 桁が変わる量は対数のノブにし、表示は物理量そのもの（§0）。
 
+use std::sync::Arc;
+
 use nih_plug::prelude::*;
 
 use crate::patch::Patch;
@@ -22,6 +24,18 @@ pub struct VariableGuitarParams {
     pub youngs: FloatParam,
     #[id = "loss"]
     pub internal_loss: FloatParam,
+
+    // --- 駒・ボディ・ネック ---
+    #[id = "bmob"]
+    pub bridge_mobility: FloatParam,
+    #[id = "bdens"]
+    pub body_density: FloatParam,
+    #[id = "bmass"]
+    pub body_mass: FloatParam,
+    #[id = "nstiff"]
+    pub neck_stiffness: FloatParam,
+    #[id = "nmass"]
+    pub neck_mass: FloatParam,
 
     // --- ピック ---
     #[id = "pstiff"]
@@ -119,6 +133,13 @@ impl Default for VariableGuitarParams {
             youngs: log_param("Young's Modulus", 200.0, 1.0, 1000.0, " GPa", 1),
             internal_loss: log_param("Internal Loss", 0.1, 0.001, 1.0, "", 3),
 
+            bridge_mobility: log_param("Bridge Mobility", 1e-4, 1e-6, 1e-1, " s/kg", 0)
+                .with_value_to_string(Arc::new(|v| format!("{v:.1e}"))),
+            body_density: log_param("Body Density", 500.0, 50.0, 7850.0, " kg/m³", 0),
+            body_mass: log_param("Body Mass", 1.0, 0.3, 5.0, "×", 2),
+            neck_stiffness: log_param("Neck Stiffness", 12.0, 1.0, 150.0, " GPa", 1),
+            neck_mass: log_param("Neck Mass", 1.0, 0.3, 5.0, "×", 2),
+
             pick_stiffness: log_param("Pick Stiffness", 2e4, 1e3, 1e6, " N/m", 0),
             pick_edge: log_param("Pick Edge", 2.0, 0.2, 15.0, " mm", 1),
             pluck_pos: lin_param("Pluck Pos", 0.12, 0.02, 0.5, "", 3),
@@ -179,6 +200,12 @@ impl VariableGuitarParams {
             density: self.density.value(),
             youngs: self.youngs.value() * 1e9,
             internal_loss: self.internal_loss.value(),
+
+            bridge_mobility: self.bridge_mobility.value(),
+            body_density: self.body_density.value(),
+            body_mass: self.body_mass.value(),
+            neck_stiffness: self.neck_stiffness.value() * 1e9,
+            neck_mass: self.neck_mass.value(),
 
             pick_stiffness: self.pick_stiffness.value(),
             pick_edge: self.pick_edge.value() * 1e-3,

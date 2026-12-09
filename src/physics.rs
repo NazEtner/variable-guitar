@@ -22,10 +22,10 @@ const WOUND_FILL: f32 = 0.82;
 const AIR_VISCOSITY: f32 = 1.8e-5;
 const AIR_DENSITY: f32 = 1.2;
 
-/// 終端（駒・ナット・フレット）で失う減衰率 [1/s]。
-/// §8.2 でネックとボディのアドミタンスから部分音ごとに求めるまでの仮の値
-const TERMINATION_OPEN: f32 = 0.7;
-const TERMINATION_FRETTED: f32 = 1.0;
+/// ナットの溝・フレットと指の肉で失う減衰率 [1/s]（押弦すると指の分だけ増える）。
+/// 駒とネックが動いて失う分は、部分音ごとに body.rs のモードとの結合から出る
+const TERMINATION_OPEN: f32 = 0.5;
+const TERMINATION_FRETTED: f32 = 0.8;
 /// 内部損失 0.1（鋼）のとき 4 kHz の部分音の T60 が 1 s 弱になる係数 [s]
 const INTERNAL_LOSS_COEF: f32 = 1.3e-7;
 /// 巻線どうしの摩擦の分だけ巻弦は内部損失が大きい
