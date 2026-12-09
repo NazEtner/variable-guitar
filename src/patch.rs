@@ -1,0 +1,159 @@
+//! DSP が読むパラメータのスナップショット（物理量そのものの単位で持つ）。
+//!
+//! `params.rs` のノブから 1 ブロックごとに作る。既定値は実物の値（docs/DESIGN.md の太字）。
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Patch {
+    // --- 弦（§2, §6）---
+    /// 1 弦のゲージ [m]
+    pub gauge: f32,
+    /// 0 = 全弦 1 弦と同じ太さ、1 = 実物のセットの比
+    pub gauge_tracking: f32,
+    /// 巻弦のコア比に掛ける倍率（1 = セットのまま）
+    pub core_ratio: f32,
+    /// スケール長 [m]
+    pub scale: f32,
+    /// 弦の密度 [kg/m³]
+    pub density: f32,
+    /// ヤング率 [Pa]
+    pub youngs: f32,
+    /// 内部損失（0.1 = 鋼）
+    pub internal_loss: f32,
+
+    // --- ピック（§4）---
+    /// ピックの剛性 [N/m]
+    pub pick_stiffness: f32,
+    /// 接触幅 [m]
+    pub pick_edge: f32,
+    /// 弾く位置（ブリッジからの距離 / スケール長）
+    pub pluck_pos: f32,
+    /// ピックの角度 [rad]。0 で垂直偏波だけを揺らす
+    pub pick_angle: f32,
+
+    // --- ピックアップ（§5）---
+    /// ブリッジ側 / ネック側の位置（ブリッジからの距離 / スケール長）
+    pub bridge_pos: f32,
+    pub neck_pos: f32,
+    /// 0 = ブリッジだけ、1 = ネックだけ
+    pub pickup_mix: f32,
+    /// 2 つのコイルの間隔 [m]（0 = シングルコイル）
+    pub coil_spacing: f32,
+    /// 磁気の窓の幅 [m]
+    pub aperture: f32,
+    /// 水平方向の感度（0 = 垂直だけ）
+    pub polar: f32,
+    /// コイルのインダクタンス [H]
+    pub inductance: f32,
+    /// ケーブルの容量 [F]
+    pub cable_capacitance: f32,
+
+    // --- 演奏（§7 の一部）---
+    /// ストロークの広がり（1 = 実物程度）
+    pub strum_spread: f32,
+    /// 0 = ローポジション、1 = ハイポジション
+    pub position_preference: f32,
+    /// ノートオフ後に弦が止まるまでの T60 [s]
+    pub release: f32,
+    /// ピッチベンドの幅 [半音]
+    pub bend_range: f32,
+
+    // --- 内蔵アンプ（§13）---
+    /// false で DI のまま出す
+    pub amp_on: bool,
+    /// 1 段目の後ろの可変抵抗の位置（0 … 1、A カーブ）
+    pub drive: f32,
+    pub preamp_stages: usize,
+    pub bass: f32,
+    pub middle: f32,
+    pub treble: f32,
+    /// 0 = Fender … 1 = Marshall
+    pub stack_type: f32,
+    pub master: f32,
+    pub sag: f32,
+    /// スピーカーの口径 [inch]
+    pub speaker_size: f32,
+    /// 0 = センター … 1 = コーンの端
+    pub mic_position: f32,
+    /// [m]
+    pub mic_distance: f32,
+
+    /// 出力の音量 [倍]
+    pub gain: f32,
+}
+
+impl Default for Patch {
+    fn default() -> Self {
+        Self {
+            gauge: 0.254e-3,
+            gauge_tracking: 1.0,
+            core_ratio: 1.0,
+            scale: 0.648,
+            density: 7850.0,
+            youngs: 200e9,
+            internal_loss: 0.1,
+
+            pick_stiffness: 2e4,
+            pick_edge: 2e-3,
+            pluck_pos: 0.12,
+            pick_angle: 20f32.to_radians(),
+
+            bridge_pos: 0.06,
+            neck_pos: 0.25,
+            pickup_mix: 0.0,
+            coil_spacing: 0.0,
+            aperture: 8e-3,
+            polar: 0.25,
+            inductance: 3.0,
+            cable_capacitance: 500e-12,
+
+            strum_spread: 1.0,
+            position_preference: 0.0,
+            release: 0.12,
+            bend_range: 2.0,
+
+            amp_on: true,
+            drive: 0.5,
+            preamp_stages: 2,
+            bass: 0.5,
+            middle: 0.5,
+            treble: 0.5,
+            stack_type: 0.3,
+            master: 0.4,
+            sag: 0.3,
+            speaker_size: 12.0,
+            mic_position: 0.3,
+            mic_distance: 0.05,
+
+            gain: 1.0,
+        }
+    }
+}
+
+impl Patch {
+    /// 弦のモード（周波数・減衰・ピックアップの重み）に効く値だけを残したもの。
+    /// 弦はこれが変わったときだけ係数を計算し直す
+    pub fn string_part(&self) -> Self {
+        let d = Self::default();
+        Self {
+            strum_spread: d.strum_spread,
+            position_preference: d.position_preference,
+            bend_range: d.bend_range,
+            inductance: d.inductance,
+            cable_capacitance: d.cable_capacitance,
+            amp_on: d.amp_on,
+            drive: d.drive,
+            preamp_stages: d.preamp_stages,
+            bass: d.bass,
+            middle: d.middle,
+            treble: d.treble,
+            stack_type: d.stack_type,
+            master: d.master,
+            sag: d.sag,
+            speaker_size: d.speaker_size,
+            mic_position: d.mic_position,
+            mic_distance: d.mic_distance,
+            gain: d.gain,
+            ..*self
+        }
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "variable_guitar"
+version = "0.1.0"
+edition = "2021"
+description = "Modal electric guitar whose strings, pick and pickups morph from real values to impossible ones"
+# nih-plug の VST3 ラッパーは GPLv3 の vst3-sys に依存するため（docs/DESIGN.md §12）
+license = "GPL-3.0-or-later"
+
+[workspace]
+members = ["xtask"]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "variable_guitar_standalone"
+path = "src/bin/standalone.rs"
+
+[dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs", "standalone"] }
+# スタンドアロン版で、出力デバイスの今のサンプルレートを調べる（nih-plug が使うのと同じ版）
+cpal = "0.15"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

@@ -1,0 +1,31 @@
+# Variable Guitar
+
+弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
+設計は [docs/DESIGN.md](docs/DESIGN.md)。
+
+## 今できること（DESIGN §10 の 1）
+
+- 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
+- 線形のピック（弾く位置・接触幅・剛性・角度）
+- 磁気ピックアップのコムフィルタ（位置・開口・コイル間隔、ブリッジ / ネックの混合）とコイルの RLC
+- 最小限の運指（手の位置を持って弦とフレットを選ぶ）と、和音のストローク（低い弦から順に遅らせる）
+- ピッチベンド
+- 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
+  スピーカーの共振と分割振動、マイクの位置と距離。`Amp` を切れば DI のまま出る
+
+## 使い方
+
+```powershell
+# WAV に書き出す（パラメータは Patch のフィールド名で上書きできる）
+cargo run --release --example render -- renders/demo.wav demo
+cargo run --release --example render -- renders/neck.wav demo pickup_mix=1
+cargo run --release --example render -- renders/lead.wav demo drive=0.8 preamp_stages=3 stack_type=1 master=0.6
+cargo run --release --example render -- renders/di.wav demo amp=0
+cargo run --release --example render -- renders/a2.wav note 45 0.8 6
+
+# プラグイン（target/bundled に CLAP / VST3）
+cargo xtask bundle variable_guitar --release
+
+# スタンドアロン（画面はまだないので MIDI キーボードで弾く）
+cargo run --release --bin variable_guitar_standalone -- --midi-input <デバイス名>
+```
