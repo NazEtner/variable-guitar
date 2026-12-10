@@ -5,11 +5,14 @@
 //! ```
 //!
 //! 磁石は弦を引き寄せる負のばねでもあり、垂直偏波の周波数を少し下げる（string.rs が `magnet_stiffness` と `pull_weight` で使う）。
+//!
+//! 部屋の交流の磁界がコイルに起こす電圧（ハム、§8.6）も、弦の信号と一緒に RLC の前に足す（`Hum`）。
 
 use std::f32::consts::PI;
 
 use crate::patch::Patch;
 use crate::util::filters::Biquad;
+use crate::util::rng::hash_bipolar;
 
 /// コイルの直流抵抗 [Ω/H]（巻き数が増えると L と一緒に R も増える。3 H で 6 kΩ）
 const COIL_R_PER_HENRY: f32 = 2000.0;
@@ -22,6 +25,94 @@ const HEIGHT_REF: f32 = 2.5e-3;
 /// 既定の高さ・Magnet Strength 1・断面積 1 mm² の弦にかかる引力の負のばね [N/m]
 const MAGNET_PULL: f32 = 10.0;
 const PULL_AREA: f32 = 1e-6;
+
+/// ハムの倍音の数
+const HUM_HARMONICS: usize = 11;
+/// 部屋の磁界の第 n 倍音の大きさ（奇数次が多い）。電圧は微分なのでさらに n 倍になる
+const HUM_FIELD: [f32; HUM_HARMONICS] = [1.0, 0.02, 0.25, 0.01, 0.12, 0.0, 0.06, 0.0, 0.03, 0.0, 0.015];
+/// Hum = 1 のときの電圧の RMS [V]
+const HUM_VOLTS: f32 = 3e-3;
+/// ハムバッカーの 2 つのコイルの差（一様な磁界でも打ち消し残る割合）と、
+/// 磁界の音源までの距離 [m]（磁界 ∝ 1/d³ なので、間隔 s のコイルで強さが 3s/d 違う）
+const HUMBUCK_MISMATCH: f32 = 0.03;
+const HUM_SOURCE_DISTANCE: f32 = 1.0;
+
+/// ハムの電圧（DESIGN §8.6「ハムの実装の方針」）。基本の位相を回し、倍音は複素数の掛け算で作る
+#[derive(Clone, Copy, Debug)]
+pub struct Hum {
+    /// 第 n 倍音の cos・sin の係数（RMS が 1 になるようにそろえてある）
+    coef: [(f32, f32); HUM_HARMONICS],
+    /// 基本の位相（e^{iθ}）と、1 サンプルの回転
+    re: f32,
+    im: f32,
+    step: (f32, f32),
+    key: (bool, f32),
+    /// 今の大きさ（RLC の前の単位で）
+    gain: f32,
+}
+
+impl Default for Hum {
+    fn default() -> Self {
+        let mut coef = [(0.0, 0.0); HUM_HARMONICS];
+        let mut power = 0.0;
+        for (i, c) in coef.iter_mut().enumerate() {
+            let a = HUM_FIELD[i] * (i + 1) as f32;
+            let ph = PI * hash_bipolar(7, i as u32);
+            *c = (a * ph.cos(), a * ph.sin());
+            power += 0.5 * a * a;
+        }
+        let norm = 1.0 / power.sqrt();
+        for c in coef.iter_mut() {
+            *c = (c.0 * norm, c.1 * norm);
+        }
+        Self { coef, re: 1.0, im: 0.0, step: (1.0, 0.0), key: (false, 0.0), gain: 0.0 }
+    }
+}
+
+impl Hum {
+    /// `scale` は 1 V を RLC の前の単位に直す係数
+    pub fn update(&mut self, p: &Patch, fs: f32, scale: f32) {
+        let key = (p.mains_60, fs);
+        if key != self.key {
+            self.key = key;
+            let f = if p.mains_60 { 60.0 } else { 50.0 };
+            let (s, c) = (2.0 * PI * f / fs).sin_cos();
+            self.step = (c, s);
+        }
+        let cancel = if p.coil_spacing > 0.0 {
+            HUMBUCK_MISMATCH + 3.0 * p.coil_spacing / HUM_SOURCE_DISTANCE
+        } else {
+            1.0
+        };
+        self.gain = p.hum.max(0.0) * HUM_VOLTS * cancel * scale;
+    }
+
+    #[inline]
+    pub fn process(&mut self) -> f32 {
+        if self.gain == 0.0 {
+            return 0.0;
+        }
+        let (c1, s1) = (self.re, self.im);
+        let (mut c, mut s) = (c1, s1);
+        let mut y = 0.0;
+        for &(a, b) in &self.coef {
+            y += a * c + b * s;
+            (c, s) = (c * c1 - s * s1, s * c1 + c * s1);
+        }
+        // 基本の位相を回し、丸め誤差で大きさがずれないよう 1 に戻す
+        let (sc, ss) = self.step;
+        let (re, im) = (c1 * sc - s1 * ss, s1 * sc + c1 * ss);
+        let g = 1.5 - 0.5 * (re * re + im * im);
+        self.re = re * g;
+        self.im = im * g;
+        y * self.gain
+    }
+
+    pub fn reset(&mut self) {
+        self.re = 1.0;
+        self.im = 0.0;
+    }
+}
 
 /// 磁束の非線形（DESIGN §5「磁束の非線形と引力の実装の方針」）
 ///
@@ -195,6 +286,40 @@ mod tests {
         }
         let h1 = c1.hypot(s1) * 2.0 / n as f32;
         (h1 / amp, c2.hypot(s2) / c1.hypot(s1))
+    }
+
+    /// ハムを 1 秒鳴らした RMS [V]（scale = 1）
+    fn hum_rms(p: &Patch) -> f32 {
+        let mut hum = Hum::default();
+        hum.update(p, 48_000.0, 1.0);
+        let x: Vec<f32> = (0..48_000).map(|_| hum.process()).collect();
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn humbucker_cancels_hum() {
+        let single = hum_rms(&Patch { hum: 1.0, ..Patch::default() });
+        assert!((single / HUM_VOLTS - 1.0).abs() < 0.02, "{single}");
+        let bucker = hum_rms(&Patch { hum: 1.0, coil_spacing: 18e-3, ..Patch::default() });
+        let wide = hum_rms(&Patch { hum: 1.0, coil_spacing: 50e-3, ..Patch::default() });
+        let db = 20.0 * (bucker / single).log10();
+        assert!((-24.0..-18.0).contains(&db), "{db} dB");
+        assert!(wide > bucker * 1.5);
+        assert_eq!(hum_rms(&Patch { hum: 0.0, ..Patch::default() }), 0.0);
+    }
+
+    #[test]
+    fn hum_repeats_at_the_mains_period() {
+        for (mains_60, period) in [(false, 960), (true, 800)] {
+            let mut hum = Hum::default();
+            hum.update(&Patch { hum: 1.0, mains_60, ..Patch::default() }, 48_000.0, 1.0);
+            // 長く回しても位相の大きさがずれない
+            let x: Vec<f32> = (0..480_000 + period).map(|_| hum.process()).collect();
+            let n = x.len();
+            let diff = (0..period).map(|i| (x[n - period + i] - x[n - 2 * period + i]).abs()).fold(0.0, f32::max);
+            assert!(diff < 1e-5, "{mains_60}: {diff}");
+            assert!(x.iter().all(|v| v.abs() < 5.0 * HUM_VOLTS));
+        }
     }
 
     #[test]

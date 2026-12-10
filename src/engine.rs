@@ -14,10 +14,11 @@ use crate::excite::Touch;
 use crate::fx::{chorus::Chorus, comp::Compressor, delay, delay::Delay, overdrive::Overdrive, reverb};
 use crate::patch::Patch;
 use crate::perform::chords::{self, ChordBook, Voice, MAX_NOTES};
+use crate::perform::humanize::{self, Feel, Moment};
 use crate::perform::stroke::{self, Pendulum, Stroke};
 use crate::perform::{Fingering, BLOCKED, MAX_FRET};
 use crate::physics::NUM_STRINGS;
-use crate::pickup::Rlc;
+use crate::pickup::{Hum, Rlc};
 use crate::string::{GuitarString, TOUCH_LEFT, TOUCH_PALM};
 use crate::util::filters::DcBlocker;
 
@@ -55,6 +56,8 @@ struct Pending {
     at: u64,
     /// 押さえずに左手を触れたまま弾く（ミュート弦・デッドノート）。値は触れる位置 [フレット]
     mute: Option<f32>,
+    /// 手の具合（ピックの位置・角度・押弦の圧力。力はベロシティに掛けてある、§7.5）
+    feel: Feel,
 }
 
 /// 弦を押さえている MIDI ノート
@@ -86,6 +89,8 @@ struct StrokeState {
     step: f32,
     /// このストロークで弾く弦
     strings: [bool; NUM_STRINGS],
+    /// 揺らぎの種にする位置（§7.5）
+    moment: Moment,
 }
 
 pub struct Engine {
@@ -111,8 +116,11 @@ pub struct Engine {
     bend: f32,
     /// CC で受け取った Palm Mute（0 … 1）
     palm_cc: f32,
+    /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
+    press: [f32; NUM_STRINGS],
     body: Body,
     rlc: Rlc,
+    hum: Hum,
     dc: DcBlocker,
     amp: Amp,
     comp: Compressor,
@@ -148,8 +156,10 @@ impl Engine {
             transport: None,
             bend: 0.0,
             palm_cc: 0.0,
+            press: [0.0; NUM_STRINGS],
             body: Body::new(),
             rlc: Rlc::default(),
+            hum: Hum::default(),
             dc,
             amp: Amp::new(fs),
             comp: Compressor::default(),
@@ -194,6 +204,7 @@ impl Engine {
         for s in 0..NUM_STRINGS {
             if self.held[s].is_some_and(|h| h.owner == note) {
                 self.held[s] = None;
+                self.press[s] = 0.0;
                 if self.pending[s].take().is_none() {
                     self.strings[s].release();
                 }
@@ -233,6 +244,7 @@ impl Engine {
         for s in 0..NUM_STRINGS {
             self.held[s] = None;
             self.pending[s] = None;
+            self.press[s] = 0.0;
             self.strings[s].release();
         }
     }
@@ -250,6 +262,7 @@ impl Engine {
         self.stroke = None;
         self.last_pluck = [None; NUM_STRINGS];
         self.rlc.reset();
+        self.hum.reset();
         self.dc.reset();
         self.amp.reset();
         self.comp.reset();
@@ -260,6 +273,7 @@ impl Engine {
         self.body.reset();
         self.bend = 0.0;
         self.palm_cc = 0.0;
+        self.press = [0.0; NUM_STRINGS];
     }
 
     pub fn active_strings(&self) -> usize {
@@ -353,13 +367,23 @@ impl Engine {
             Some(st) => st,
             None => {
                 let single = if count == 1 { (0..NUM_STRINGS).find(|&s| voices[s].is_some()) } else { None };
-                let dir = self.pendulum.next(self.beat_at(now), now, self.fs, self.patch.economy_picking, single);
+                let beat = self.beat_at(now);
+                let dir = self.pendulum.next(beat, now, self.fs, self.patch.economy_picking, single);
+                // 揺らぎ（§7.5）: 拍の位置と速さで力を変え、ストローク全体を少し遅らせる
+                let amount = self.patch.humanize;
+                let moment = Moment::new(beat, self.tempo, now, self.fs);
+                let since = self.stroke.map(|st| now.saturating_sub(st.start) as f32 / self.fs);
+                let accent = humanize::accent(amount, beat, since);
+                for v in voices.iter_mut().flatten() {
+                    v.velocity = (v.velocity * accent).min(1.0);
+                }
                 let mean = voices.iter().flatten().map(|v| v.velocity).sum::<f32>() / count as f32;
                 let step = stroke::strum_step(self.patch.strum_spread, mean, self.tempo, dir) * self.fs;
                 if dir == Stroke::Up && count >= UP_SKIP_FROM && mean < UP_SKIP_MAX_VELOCITY {
                     Self::skip_lowest(&mut voices);
                 }
-                let mut st = StrokeState { start: now, dir, step, strings: [false; NUM_STRINGS] };
+                let start = now + (humanize::stroke_delay(amount, &moment) * self.fs) as u64;
+                let mut st = StrokeState { start, dir, step, strings: [false; NUM_STRINGS], moment };
                 self.add_muted_strings(&voices, mean, &mut st);
                 st
             }
@@ -381,22 +405,28 @@ impl Engine {
                 (v.velocity, None)
             };
             let velocity = if st.dir == Stroke::Up { velocity * stroke::UP_VELOCITY } else { velocity };
-            self.held[s] = Some(Held { note: self.strings[s].open_note() + v.fret, owner: v.owner });
-            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute });
+            let note = self.strings[s].open_note() + v.fret;
+            let feel = humanize::feel(self.patch.humanize, &st.moment, note, s, mute.is_none() && v.fret > 0);
+            let velocity = (velocity * feel.force).min(1.0);
+            self.held[s] = Some(Held { note, owner: v.owner });
+            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute, feel });
         }
-        // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる
-        let mut rank = 0.0;
+        // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる。弦の間隔も少し揺らす（§7.5）
+        let (mut rank, mut offset) = (0, 0.0);
         for i in 0..NUM_STRINGS {
             let s = if st.dir == Stroke::Down { NUM_STRINGS - 1 - i } else { i };
             if !st.strings[s] {
                 continue;
             }
+            if rank > 0 {
+                offset += st.step * humanize::step_factor(self.patch.humanize, &st.moment, rank);
+            }
             if let Some(p) = &mut self.pending[s] {
                 if voices[s].is_some() || p.mute.is_some() || joining.is_some() {
-                    p.at = st.start + (rank * st.step) as u64;
+                    p.at = st.start + offset as u64;
                 }
             }
-            rank += 1.0;
+            rank += 1;
         }
         self.stroke = Some(st);
     }
@@ -419,8 +449,11 @@ impl Engine {
             if st.dir == Stroke::Up {
                 velocity *= stroke::UP_VELOCITY;
             }
+            let feel = humanize::feel(self.patch.humanize, &st.moment, self.strings[s].open_note(), s, false);
+            let velocity = (velocity * feel.force).min(1.0);
             st.strings[s] = true;
-            self.pending[s] = Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand) });
+            self.pending[s] =
+                Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand), feel });
         }
     }
 
@@ -484,6 +517,8 @@ impl Engine {
     pub fn render(&mut self, patch: &Patch, left: &mut [f32], right: &mut [f32]) {
         self.patch = *patch;
         self.rlc.update(patch, self.fs);
+        // ハムはコイルの中で生じるので、弦の信号と一緒に RLC を通す（1 V = 1 / OUTPUT_SCALE）
+        self.hum.update(patch, self.fs, 1.0 / OUTPUT_SCALE);
         let bend = self.bend * patch.bend_range;
         let palm = Touch::palm(patch.palm_mute.max(self.palm_cc), patch.palm_position);
         let mut start = 0;
@@ -507,13 +542,19 @@ impl Engine {
                                 string.set_touch(TOUCH_LEFT, None);
                             }
                         }
+                        // 押弦の圧力は、押さえているあいだ張力を上げたまま（§7.5）
+                        self.press[s] = p.feel.press / 100.0;
                         string.set_touch(TOUCH_PALM, palm);
-                        string.update(patch, bend, self.fs);
-                        string.pluck(patch, p.velocity, p.stroke);
+                        string.update(patch, bend + self.press[s], self.fs);
+                        // ピックの位置と角度の揺らぎ
+                        let mut hand = *patch;
+                        hand.pluck_pos = (patch.pluck_pos + p.feel.pos / patch.scale).clamp(0.01, 0.5);
+                        hand.pick_angle = (patch.pick_angle + p.feel.angle).clamp(0.0, std::f32::consts::FRAC_PI_2);
+                        string.pluck(&hand, p.velocity, p.stroke);
                     }
                     _ => {
                         string.set_touch(TOUCH_PALM, palm);
-                        string.update(patch, bend, self.fs);
+                        string.update(patch, bend + self.press[s], self.fs);
                     }
                 }
             }
@@ -531,7 +572,8 @@ impl Engine {
             let buf = &mut self.buf[..len];
             let rbuf = &mut self.right[..len];
             for x in buf.iter_mut() {
-                *x = self.dc.process(self.rlc.process(*x)) * OUTPUT_SCALE;
+                let v = *x + self.hum.process();
+                *x = self.dc.process(self.rlc.process(v)) * OUTPUT_SCALE;
             }
             // ペダル（モノラル）→ アンプとキャビネット（ここからステレオ）→ 空間系
             if patch.comp_on {
@@ -596,16 +638,17 @@ mod tests {
         assert!(tail[1] < tail[0] * 0.5, "{tail:?}");
     }
 
-    /// ノートを渡して 1 ブロック進め、弦ごとの（フレット, 弾く順の遅れ [サンプル]）を返す
+    /// ノートを渡して 1 ブロック進め、弦ごとの（フレット, 弾く順の遅れ [サンプル]）を返す。
+    /// 遅れはストロークの最初の弦から数える（揺らぎでストローク全体が遅れる分は含めない）
     fn strike(e: &mut Engine, p: &Patch, notes: &[u8], velocity: f32) -> [Option<(u8, u64)>; NUM_STRINGS] {
         for &n in notes {
             e.note_on(n, velocity);
         }
-        let now = e.clock;
         let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
         e.patch = *p;
         e.resolve();
-        let out = std::array::from_fn(|s| e.pending[s].map(|q| (q.fret, q.at - now)));
+        let first = e.pending.iter().flatten().map(|q| q.at).min().unwrap_or(e.clock);
+        let out = std::array::from_fn(|s| e.pending[s].map(|q| (q.fret, q.at - first)));
         e.render(p, &mut l, &mut r);
         out
     }
@@ -751,10 +794,57 @@ mod tests {
         assert!((cc / palm - 1.0).abs() < 0.01, "{cc} vs {palm}");
     }
 
+    /// 同じ音を 8 分で `n` 回弾き、弾くたびの（遅れ [サンプル], ベロシティ, ピックの位置のずれ）を返す
+    fn repeated(p: &Patch, n: usize) -> Vec<(u64, f32, f32)> {
+        let mut e = Engine::new(48_000.0);
+        let mut out = vec![];
+        for i in 0..n {
+            e.set_transport(120.0, Some(i as f64 * 0.5));
+            let now = e.clock;
+            e.note_on(45, 0.7);
+            e.patch = *p;
+            e.resolve();
+            let q = e.pending.iter().flatten().next().copied().unwrap();
+            out.push((q.at - now, q.velocity, q.feel.pos));
+            let (mut l, mut r) = (vec![0.0; 12_000], vec![0.0; 12_000]);
+            e.render(p, &mut l, &mut r);
+            e.note_off(45);
+        }
+        out
+    }
+
+    #[test]
+    fn humanize_varies_each_note_and_repeats_exactly() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let a = repeated(&p, 8);
+        // 毎回違う（遅れ・力・位置）が、同じ位置で弾き直せば同じになる
+        assert!(a.windows(2).all(|w| w[0] != w[1]), "{a:?}");
+        assert_eq!(a, repeated(&p, 8));
+        // 遅らせる向きだけ、4 ms 以内
+        assert!(a.iter().all(|&(d, _, _)| d <= 192), "{a:?}");
+        // 拍頭（偶数番目）は裏より強い
+        let down: f32 = a.iter().step_by(2).map(|x| x.1).sum();
+        let up: f32 = a.iter().skip(1).step_by(2).map(|x| x.1).sum();
+        assert!(down > up, "{down} vs {up}");
+        // Humanize 0 なら MIDI どおり
+        let plain = repeated(&Patch { humanize: 0.0, ..p }, 4);
+        assert!(plain.iter().all(|&(d, _, pos)| d == 0 && pos == 0.0), "{plain:?}");
+    }
+
     #[test]
     fn idle_engine_outputs_silence() {
-        let p = Patch::default();
+        let p = Patch { hum: 0.0, ..Patch::default() };
         let mut e = Engine::new(48_000.0);
         assert_eq!(energy(&mut e, &p, 0.1), 0.0);
+    }
+
+    #[test]
+    fn idle_engine_hums_when_hum_is_on() {
+        // 弦が鳴っていなくても、アンプにつないだギターはハムを拾う（既定の Hum 0.1 で 0.3 mV）
+        let p = Patch { amp_on: false, gain: 1.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        energy(&mut e, &p, 0.2);
+        let rms = energy(&mut e, &p, 0.2).sqrt();
+        assert!((1e-4..1e-3).contains(&rms), "{rms}");
     }
 }

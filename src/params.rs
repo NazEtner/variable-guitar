@@ -66,6 +66,12 @@ pub struct VariableGuitarParams {
     pub pickup_height: FloatParam,
     #[id = "magnet"]
     pub magnet: FloatParam,
+    #[id = "age"]
+    pub string_age: FloatParam,
+    #[id = "hum"]
+    pub hum: FloatParam,
+    #[id = "mains"]
+    pub mains_60: BoolParam,
     #[id = "induct"]
     pub inductance: FloatParam,
     #[id = "cable"]
@@ -74,6 +80,8 @@ pub struct VariableGuitarParams {
     // --- 演奏 ---
     #[id = "strum"]
     pub strum_spread: FloatParam,
+    #[id = "human"]
+    pub humanize: FloatParam,
     #[id = "posp"]
     pub position_preference: FloatParam,
     #[id = "letring"]
@@ -242,10 +250,14 @@ impl Default for VariableGuitarParams {
             polar: lin_param("Polar Sensitivity", 0.25, 0.0, 1.0, "", 2),
             pickup_height: log_param("Pickup Height", 2.5, 0.3, 15.0, " mm", 2),
             magnet: lin_param("Magnet Strength", 1.0, 0.0, 4.0, "", 2),
+            string_age: lin_param("String Age", 0.0, 0.0, 1.0, "", 2),
+            hum: lin_param("Hum", 0.1, 0.0, 1.0, "", 2),
+            mains_60: BoolParam::new("Mains 60 Hz", false),
             inductance: log_param("Inductance", 3.0, 0.05, 20.0, " H", 2),
             cable: log_param("Cable Capacitance", 500.0, 50.0, 22_000.0, " pF", 0),
 
             strum_spread: lin_param("Strum Spread", 1.0, 0.0, 3.0, "×", 2),
+            humanize: lin_param("Humanize", 1.0, 0.0, 3.0, "×", 2),
             position_preference: lin_param("Position Preference", 0.0, 0.0, 1.0, "", 2),
             let_ring: lin_param("Let Ring", 0.3, 0.0, 1.0, "", 2),
             shape_fidelity: lin_param("Shape Fidelity", 0.0, 0.0, 1.0, "", 2),
@@ -348,10 +360,14 @@ impl VariableGuitarParams {
             polar: self.polar.value(),
             pickup_height: self.pickup_height.value() * 1e-3,
             magnet: self.magnet.value(),
+            string_age: self.string_age.value(),
+            hum: self.hum.value(),
+            mains_60: self.mains_60.value(),
             inductance: self.inductance.value(),
             cable_capacitance: self.cable.value() * 1e-12,
 
             strum_spread: self.strum_spread.value(),
+            humanize: self.humanize.value(),
             position_preference: self.position_preference.value(),
             let_ring: self.let_ring.value(),
             shape_fidelity: self.shape_fidelity.value(),

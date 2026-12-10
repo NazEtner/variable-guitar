@@ -38,6 +38,7 @@ use crate::pickup::sinc;
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
+use crate::util::rng::hash_bipolar;
 use crate::pickup::{self, Flux};
 
 pub const MAX_MODES: usize = 256;
@@ -57,6 +58,14 @@ const SILENCE: f32 = 1e-7;
 const MIN_PULLED_RATIO2: f32 = 0.0025;
 /// ピックアップの数（ブリッジ側・ネック側）
 const PICKUPS: usize = 2;
+/// String Age = 1 のときの部分音の不規則なずれの最大 [セント]（巻弦はさらに 1.5 倍）と、
+/// 水平偏波の周波数の比のずれの最大（DESIGN §8.4）
+const AGE_DETUNE_CENTS: f32 = 6.0;
+const AGE_WOUND_DETUNE: f32 = 1.5;
+const AGE_OVAL: f32 = 0.0015;
+/// String Age = 1 のときに足す減衰率 [1/s]: 一律の分と、(f / 1 kHz)² に比例する分
+const AGE_LOSS_FLAT: f32 = 0.3;
+const AGE_LOSS_HF: f32 = 2.5;
 
 /// 偏波（0 = 垂直、1 = 水平）
 const POLS: usize = 2;
@@ -312,16 +321,27 @@ impl GuitarString {
         // 磁石の負のばね → 垂直偏波の ω² を下げる量: 2 K_m / (μ l)（選んでいないピックアップの磁石も引く）
         let area = s.mu / p.density.max(1.0);
         let pull = 2.0 * pickup::magnet_stiffness(p, area) / (s.mu * l);
+        // 古い弦: 部分音ごとの不規則なずれ、断面が真円でないことによる偏波のずれ、高域の損失（DESIGN §8.4）
+        let age = p.string_age.clamp(0.0, 1.0);
+        let detune = age * AGE_DETUNE_CENTS * if s.wound { AGE_WOUND_DETUNE } else { 1.0 };
+        let oval = 1.0 + age * AGE_OVAL * hash_bipolar(self.idx as u32 + 201, 0);
         let mut n_modes = 0;
         for k in 0..MAX_MODES {
             let n = k + 1;
-            let f = f0 * physics::partial_ratio(n, b);
-            if f >= f_max {
+            let mut f = f0 * physics::partial_ratio(n, b);
+            // 基本音はずらさない（音高を変えない）
+            if detune > 0.0 && n > 1 {
+                f *= 2f32.powf(detune * hash_bipolar(self.idx as u32 + 101, n as u32) / 1200.0);
+            }
+            if f * oval.max(1.0) >= f_max {
                 break;
             }
             n_modes = n;
             self.freq[k] = f;
-            let sigma = physics::decay_rate(p, &s, self.idx, n, f, fretted) + residual;
+            let khz = f * 1e-3;
+            let sigma = physics::decay_rate(p, &s, self.idx, n, f, fretted)
+                + residual
+                + age * (AGE_LOSS_FLAT + AGE_LOSS_HF * khz * khz);
             let kn = n as f32 * std::f32::consts::PI / l;
             let sign = if n % 2 == 1 { 1.0 } else { -1.0 };
             self.kb[k] = tension * kn;
@@ -332,7 +352,7 @@ impl GuitarString {
             let pulled: f32 = pickups.iter().map(|&(x, _)| pickup::pull_weight(p, x, l, n)).sum();
             let ratio2 = (1.0 - pull * pulled / (TAU * f).powi(2)).max(MIN_PULLED_RATIO2);
             for pol in 0..POLS {
-                let f_pol = if pol == 0 { f * ratio2.sqrt() } else { f };
+                let f_pol = if pol == 0 { f * ratio2.sqrt() } else { f * oval };
                 let omega = TAU * f_pol / fs;
                 let r = (-(sigma + release) / fs).exp();
                 self.set_mode(pol, k, omega, r);
@@ -906,6 +926,36 @@ mod tests {
         let strong = Patch { magnet: 4.0, pickup_height: 1.2e-3, ..p };
         assert!(1.0 - pulled_ratio(&strong, 5, 12, 1) > (1.0 - low) * 5.0);
         assert_eq!(pulled_ratio(&Patch { magnet: 0.0, ..p }, 5, 12, 1), 1.0);
+    }
+
+    #[test]
+    fn old_strings_are_detuned_and_dull() {
+        let fs = 48_000.0;
+        let modes = |age: f32| {
+            let p = Patch { string_age: age, magnet: 0.0, ..Patch::default() };
+            let mut s = GuitarString::new(4);
+            s.set_fret(0);
+            s.update(&p, 0.0, fs);
+            let hz = |pol: usize, k: usize| s.omega[pol][k] * fs / TAU;
+            let decay = |k: usize| -(s.radius[0][k].ln()) * fs;
+            ((0..12).map(|k| (hz(0, k), hz(1, k))).collect::<Vec<_>>(), decay(0), decay(29))
+        };
+        let (new, d1_new, d30_new) = modes(0.0);
+        let (old, d1_old, d30_old) = modes(1.0);
+        let cents = |a: f32, b: f32| 1200.0 * (a / b).log2();
+        // 基本音の音高は変えない
+        assert!(cents(old[0].0, new[0].0).abs() < 1e-3);
+        // 高い部分音は不規則にずれる（巻弦なので最大 9 セント）
+        let shifts: Vec<f32> = (1..12).map(|k| cents(old[k].0, new[k].0)).collect();
+        assert!(shifts.iter().all(|c| c.abs() <= 9.0), "{shifts:?}");
+        assert!(shifts.iter().any(|c| *c > 1.0) && shifts.iter().any(|c| *c < -1.0), "{shifts:?}");
+        // 水平偏波だけが全体に少しずれる（新しい弦ではずれない）
+        assert!(new.iter().all(|&(v, h)| v == h));
+        let split = cents(old[0].1, old[0].0);
+        assert!((0.05..2.7).contains(&split.abs()), "{split}");
+        // 高い部分音ほど損失が増える
+        assert!(d1_old - d1_new < 0.5, "{d1_new} -> {d1_old}");
+        assert!(d30_old - d30_new > 10.0, "{d30_new} -> {d30_old}");
     }
 
     #[test]

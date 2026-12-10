@@ -60,6 +60,12 @@ pub struct Patch {
     pub pickup_height: f32,
     /// 磁石が弦を引く強さ（1 = 実物）
     pub magnet: f32,
+    /// 弦の古さ（0 = 新しい弦 … 1 = 死んだ弦）
+    pub string_age: f32,
+    /// ハムの大きさ（1 で電圧の RMS 3 mV）
+    pub hum: f32,
+    /// 電源の周波数が 60 Hz（false なら 50 Hz）
+    pub mains_60: bool,
     /// コイルのインダクタンス [H]
     pub inductance: f32,
     /// ケーブルの容量 [F]
@@ -68,6 +74,8 @@ pub struct Patch {
     // --- 演奏（§7 の一部）---
     /// ストロークの広がり（1 = 実物程度）
     pub strum_spread: f32,
+    /// 揺らぎ全体の倍率（0 = MIDI どおり、1 = 既定、3 = 3 倍。DESIGN §7.5）
+    pub humanize: f32,
     /// 0 = ローポジション、1 = ハイポジション
     pub position_preference: f32,
     /// 前の音を鳴らしたままにするため、別の弦を選ぶ傾向（0 … 1）
@@ -183,10 +191,14 @@ impl Default for Patch {
             polar: 0.25,
             pickup_height: 2.5e-3,
             magnet: 1.0,
+            string_age: 0.0,
+            hum: 0.1,
+            mains_60: false,
             inductance: 3.0,
             cable_capacitance: 500e-12,
 
             strum_spread: 1.0,
+            humanize: 1.0,
             position_preference: 0.0,
             let_ring: 0.3,
             shape_fidelity: 0.0,
@@ -264,6 +276,7 @@ impl Patch {
             polar: self.polar,
             pickup_height: self.pickup_height,
             magnet: self.magnet,
+            string_age: self.string_age,
             release: self.release,
             ..Self::default()
         }

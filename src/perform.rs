@@ -5,8 +5,10 @@
 //!   弦ごとの罰は呼ぶ側が決める（同じ和音で使う弦は使えない、Let Ring で鳴っている弦を避ける）
 //! - コードフォームの辞書（§7.2）: [`chords`]
 //! - ストロークの振り子（§7.3）: [`stroke`]
+//! - 揺らぎ（§7.5）: [`humanize`]
 
 pub mod chords;
+pub mod humanize;
 pub mod stroke;
 
 use crate::physics::{NUM_STRINGS, OPEN_NOTES};
