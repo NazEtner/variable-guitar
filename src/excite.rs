@@ -55,3 +55,57 @@ impl Pluck {
         tri * edge / (1.0 + x * x)
     }
 }
+
+/// 左手が弦に軽く触れて止める（ミュート弦、デッドノート）ときの抵抗の合計（弦の特性インピーダンス √(Tμ) の倍数）
+const LEFT_MUTE_DAMPING: f32 = 8.0;
+/// 左手の指の腹のばね [N/m]（押さえずに触れているだけなので弱い）
+const LEFT_MUTE_STIFFNESS: f32 = 300.0;
+/// 左手が触れる幅 [m]（2 本の指の腹が並んでいる）
+const LEFT_MUTE_WIDTH: f32 = 0.016;
+/// Palm Mute = 1 のときの手のひらの抵抗（√(Tμ) の倍数）とばね [N/m]
+const PALM_DAMPING: f32 = 20.0;
+const PALM_STIFFNESS: f32 = 1000.0;
+/// 手のひらが触れる幅 [m]
+const PALM_WIDTH: f32 = 0.02;
+
+/// 指や手のひらが弦に触れている（docs/DESIGN.md §7.7 のミュートの指）。
+///
+/// 触れている幅の両端の 2 点に、抵抗（ダッシュポット）とばねを置く。
+/// 力 F = −R·ẏ(x) − K·y(x) を各モードへ φ_n(x)·F として返す（string.rs が陰的に解く）。
+/// 触れた位置が節になるモードはあまり減衰しないので、位置次第でハーモニクスが混じる
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    /// 触れている中心の位置（駒から [m]）
+    pub x: f32,
+    /// 触れている幅 [m]
+    pub width: f32,
+    /// 抵抗の合計（弦の特性インピーダンス √(Tμ) の倍数）
+    pub damping: f32,
+    /// ばねの合計 [N/m]
+    pub stiffness: f32,
+}
+
+impl Touch {
+    /// 左手で弦を押さえずに触れる。`fret` はその位置（フレット、小数でもよい）、`scale` はスケール長 [m]
+    pub fn left_hand(scale: f32, fret: f32) -> Self {
+        Self {
+            x: scale * 2f32.powf(-fret.max(0.5) / 12.0),
+            width: LEFT_MUTE_WIDTH,
+            damping: LEFT_MUTE_DAMPING,
+            stiffness: LEFT_MUTE_STIFFNESS,
+        }
+    }
+
+    /// 右手の手のひらを駒の近く（`x` [m]）に乗せる。`amount` は 0 … 1（Palm Mute）。
+    /// 抵抗が弦の特性インピーダンスを超えると触れた点がほぼ節になって効きが頭打ちになるので、
+    /// 押し付ける強さは amount の 2 乗にして、ノブの前半でも少しずつ効くようにする
+    pub fn palm(amount: f32, x: f32) -> Option<Self> {
+        let a = amount * amount;
+        (amount > 1e-3).then_some(Self {
+            x,
+            width: PALM_WIDTH,
+            damping: PALM_DAMPING * a,
+            stiffness: PALM_STIFFNESS * a,
+        })
+    }
+}

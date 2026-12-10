@@ -17,8 +17,9 @@ use variable_guitar::patch::Patch;
 
 const FS: f32 = 48_000.0;
 
-/// (開始 [拍], 長さ [拍], ノート, ベロシティ)
+/// (開始 [拍], 長さ [拍], ノート, ベロシティ)。ノートが `PALM` なら、ベロシティの値を Palm Mute の CC として送る
 type Ev = (f32, f32, u8, f32);
+const PALM: u8 = u8::MAX;
 
 const BPM: f32 = 100.0;
 
@@ -87,6 +88,36 @@ fn demo() -> (Vec<Ev>, f32) {
             ev.push((t, len * 0.97, n, 0.8));
         }
         t += len;
+    }
+    t += 2.0;
+    // パームミュートの刻み（CC 20）: 8 分で 6 つ刻み、7・8 つ目は手のひらを離してアクセント
+    for bar in 0..2 {
+        for i in 0..8 {
+            let open = i >= 6;
+            ev.push((t, 0.0, PALM, if open { 0.0 } else { 1.0 }));
+            let v = if i % 2 == 0 { 0.85 } else { 0.7 };
+            let len = if open && bar == 1 && i == 7 { 3.0 } else { 0.45 };
+            for n in [40, 47, 52] {
+                ev.push((t, len, n, v));
+            }
+            t += 0.5;
+        }
+    }
+    t += 3.0;
+    ev.push((t, 0.0, PALM, 0.0));
+    // 16 分のカッティング: 2・4 拍目の頭だけ普通に弾き、ほかは弱い（デッドノートになる）ストローク
+    let e9: &[u8] = &[52, 56, 62, 66, 71];
+    for _ in 0..2 {
+        for i in 0..16 {
+            let b = i as f32 * 0.25;
+            let accent = i == 4 || i == 12;
+            let v = if accent { 0.8 } else { 0.05 };
+            let len = if accent { 0.4 } else { 0.15 };
+            for &n in e9 {
+                ev.push((t + b, len, n, v));
+            }
+        }
+        t += 4.0;
     }
     t += 2.0;
     let spb = 60.0 / bpm;
@@ -164,6 +195,10 @@ fn main() {
             "shape_fidelity" => p.shape_fidelity = v,
             "economy_picking" => p.economy_picking = v != 0.0,
             "channel_strings" => p.channel_strings = v != 0.0,
+            "palm_mute" => p.palm_mute = v,
+            "palm_position" => p.palm_position = v,
+            "mute_amount" => p.mute_amount = v,
+            "dead_note_threshold" => p.dead_note_threshold = v,
             "release" => p.release = v,
             "amp" => p.amp_on = v != 0.0,
             "drive" => p.drive = v,
@@ -211,7 +246,9 @@ fn main() {
     let mut timeline: Vec<(usize, bool, u8, f32)> = vec![];
     for &(s, l, n, v) in &events {
         timeline.push(((s * FS) as usize, true, n, v));
-        timeline.push((((s + l) * FS) as usize, false, n, v));
+        if n != PALM {
+            timeline.push((((s + l) * FS) as usize, false, n, v));
+        }
     }
     // 同じ時刻ならノートオフを先に
     timeline.sort_by_key(|&(t, on, _, _)| (t, on));
@@ -233,7 +270,9 @@ fn main() {
     while i < n {
         while next < timeline.len() && timeline[next].0 <= i {
             let (_, on, note, v) = timeline[next];
-            if on {
+            if note == PALM {
+                e.set_palm_mute(v);
+            } else if on {
                 e.note_on_string(note, v, string);
             } else {
                 e.note_off(note);

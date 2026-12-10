@@ -63,7 +63,8 @@ impl VariableGuitar {
             }
             NoteEvent::NoteOff { note, .. } => self.engine.note_off(note),
             NoteEvent::MidiPitchBend { value, .. } => self.engine.set_pitch_bend(value * 2.0 - 1.0),
-            NoteEvent::MidiCC { cc, .. } => match cc {
+            NoteEvent::MidiCC { cc, value, .. } => match cc {
+                engine::PALM_MUTE_CC => self.engine.set_palm_mute(value),
                 120 => self.engine.reset(),
                 123 => self.engine.all_notes_off(),
                 _ => {}

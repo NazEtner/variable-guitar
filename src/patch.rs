@@ -72,6 +72,14 @@ pub struct Patch {
     pub economy_picking: bool,
     /// MIDI チャンネル 1〜6 を 1〜6 弦に割り当てる
     pub channel_strings: bool,
+    /// 手のひらを駒の近くに乗せる強さ（0 … 1）
+    pub palm_mute: f32,
+    /// 手のひらの位置（駒から [m]）
+    pub palm_position: f32,
+    /// 自動で出すミュート音（ミュート弦・デッドノート）の量（1 = 実物程度）
+    pub mute_amount: f32,
+    /// これ以下のベロシティはデッドノートにする（0 で無効）
+    pub dead_note_threshold: f32,
     /// ノートオフ後に弦が止まるまでの T60 [s]
     pub release: f32,
     /// ピッチベンドの幅 [半音]
@@ -175,6 +183,10 @@ impl Default for Patch {
             shape_fidelity: 0.0,
             economy_picking: false,
             channel_strings: false,
+            palm_mute: 0.0,
+            palm_position: 0.015,
+            mute_amount: 1.0,
+            dead_note_threshold: 0.08,
             release: 0.12,
             bend_range: 2.0,
 

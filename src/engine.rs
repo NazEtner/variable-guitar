@@ -2,9 +2,15 @@
 //!
 //! ノートオンはすぐには弦に割り当てず、次のブロックの頭でまとめて決める。
 //! 同じタイムスタンプのノートはそこで一度に見えるので、3 音以上ならコードフォームの辞書を引ける（§7.2）。
+//!
+//! ミュート（§7.7）は弦に触れる指（excite.rs の `Touch`）で作る:
+//! - ストロークの途中にある使わない弦は、左手が触れたまま弾かれる（ミュート弦）
+//! - ベロシティが Dead Note Threshold 以下のノートは、押さえずに触れたまま弾く（デッドノート）
+//! - Palm Mute（ノブか CC 20）で、手のひらを駒の近くに乗せる
 
 use crate::amp::Amp;
 use crate::body::Body;
+use crate::excite::Touch;
 use crate::fx::{chorus::Chorus, comp::Compressor, delay, delay::Delay, overdrive::Overdrive, reverb};
 use crate::patch::Patch;
 use crate::perform::chords::{self, ChordBook, Voice, MAX_NOTES};
@@ -12,7 +18,7 @@ use crate::perform::stroke::{self, Pendulum, Stroke};
 use crate::perform::{Fingering, BLOCKED, MAX_FRET};
 use crate::physics::NUM_STRINGS;
 use crate::pickup::Rlc;
-use crate::string::GuitarString;
+use crate::string::{GuitarString, TOUCH_LEFT, TOUCH_PALM};
 use crate::util::filters::DcBlocker;
 
 /// 係数を計算し直す単位 [サンプル]（DESIGN §1: 32 サンプルごと）
@@ -32,6 +38,13 @@ const LET_RING_DECAY: f32 = 1.0;
 const UP_SKIP_FROM: usize = 5;
 /// これより強いアップは振り切るので空振りしない
 const UP_SKIP_MAX_VELOCITY: f32 = 0.85;
+/// ストロークの途中のミュート弦は、和音の平均のベロシティのこの倍で当たる（Mute Amount = 1）
+const MUTED_STRING_VELOCITY: f32 = 0.7;
+/// デッドノートのベロシティ: 閾値ちょうどでこの値、0 でその 0.7 倍（Mute Amount = 1）。
+/// 打ち込みでは弱く置いてあっても、実際には普通の強さでピックが当たる
+const DEAD_NOTE_VELOCITY: f32 = 0.7;
+/// Palm Mute の CC 番号
+pub const PALM_MUTE_CC: u8 = 20;
 
 #[derive(Clone, Copy)]
 struct Pending {
@@ -40,6 +53,8 @@ struct Pending {
     stroke: Stroke,
     /// 弾く時刻 [サンプル]
     at: u64,
+    /// 押さえずに左手を触れたまま弾く（ミュート弦・デッドノート）。値は触れる位置 [フレット]
+    mute: Option<f32>,
 }
 
 /// 弦を押さえている MIDI ノート
@@ -94,6 +109,8 @@ pub struct Engine {
     transport: Option<(f64, u64)>,
     /// ピッチベンド（−1 … 1）
     bend: f32,
+    /// CC で受け取った Palm Mute（0 … 1）
+    palm_cc: f32,
     body: Body,
     rlc: Rlc,
     dc: DcBlocker,
@@ -130,6 +147,7 @@ impl Engine {
             clock: 0,
             transport: None,
             bend: 0.0,
+            palm_cc: 0.0,
             body: Body::new(),
             rlc: Rlc::default(),
             dc,
@@ -200,6 +218,11 @@ impl Engine {
         self.transport.map(|(b, c)| b + (clock.saturating_sub(c)) as f64 / self.fs as f64 * self.tempo as f64 / 60.0)
     }
 
+    /// CC 20 の Palm Mute（0 … 1）。ノブの値と大きいほうが効く
+    pub fn set_palm_mute(&mut self, value: f32) {
+        self.palm_cc = value.clamp(0.0, 1.0);
+    }
+
     /// −1 … 1（ベンドの幅は Patch::bend_range）
     pub fn set_pitch_bend(&mut self, value: f32) {
         self.bend = value.clamp(-1.0, 1.0);
@@ -236,6 +259,7 @@ impl Engine {
         self.reverb.reset();
         self.body.reset();
         self.bend = 0.0;
+        self.palm_cc = 0.0;
     }
 
     pub fn active_strings(&self) -> usize {
@@ -335,15 +359,30 @@ impl Engine {
                 if dir == Stroke::Up && count >= UP_SKIP_FROM && mean < UP_SKIP_MAX_VELOCITY {
                     Self::skip_lowest(&mut voices);
                 }
-                StrokeState { start: now, dir, step, strings: [false; NUM_STRINGS] }
+                let mut st = StrokeState { start: now, dir, step, strings: [false; NUM_STRINGS] };
+                self.add_muted_strings(&voices, mean, &mut st);
+                st
             }
         };
+        let hand = self.fingering.hand();
+        let threshold = self.patch.dead_note_threshold;
         for s in 0..NUM_STRINGS {
             let Some(v) = voices[s] else { continue };
+            // 弱すぎるノートは押さえずに触れたまま弾く（§7.7 の 6）
+            let dead = threshold > 0.0 && v.velocity <= threshold;
+            if dead && self.patch.mute_amount <= 0.0 {
+                continue;
+            }
             st.strings[s] = true;
-            let velocity = if st.dir == Stroke::Up { v.velocity * stroke::UP_VELOCITY } else { v.velocity };
+            let (velocity, mute) = if dead {
+                let vel = DEAD_NOTE_VELOCITY * (0.7 + 0.3 * v.velocity / threshold) * self.patch.mute_amount;
+                (vel.min(1.0), Some(if v.fret > 0 { v.fret as f32 } else { hand }))
+            } else {
+                (v.velocity, None)
+            };
+            let velocity = if st.dir == Stroke::Up { velocity * stroke::UP_VELOCITY } else { velocity };
             self.held[s] = Some(Held { note: self.strings[s].open_note() + v.fret, owner: v.owner });
-            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now });
+            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute });
         }
         // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる
         let mut rank = 0.0;
@@ -353,13 +392,36 @@ impl Engine {
                 continue;
             }
             if let Some(p) = &mut self.pending[s] {
-                if voices[s].is_some() || joining.is_some() {
+                if voices[s].is_some() || p.mute.is_some() || joining.is_some() {
                     p.at = st.start + (rank * st.step) as u64;
                 }
             }
             rank += 1.0;
         }
         self.stroke = Some(st);
+    }
+
+    /// ストロークが通る弦のうち、鳴らさない弦を左手で触れたまま弾く（§7.7 の 1）。
+    /// 一番低い弦と一番高い弦のあいだだけ。ほかのノートが押さえている弦には当てない
+    fn add_muted_strings(&mut self, voices: &[Option<Voice>; NUM_STRINGS], mean: f32, st: &mut StrokeState) {
+        let amount = self.patch.mute_amount;
+        let Some(low) = (0..NUM_STRINGS).rev().find(|&s| voices[s].is_some()) else { return };
+        let Some(high) = (0..NUM_STRINGS).find(|&s| voices[s].is_some()) else { return };
+        if amount <= 0.0 || low <= high + 1 {
+            return;
+        }
+        let hand = self.fingering.hand();
+        for s in high + 1..low {
+            if voices[s].is_some() || self.held[s].is_some() {
+                continue;
+            }
+            let mut velocity = (mean * MUTED_STRING_VELOCITY * amount).min(1.0);
+            if st.dir == Stroke::Up {
+                velocity *= stroke::UP_VELOCITY;
+            }
+            st.strings[s] = true;
+            self.pending[s] = Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand) });
+        }
     }
 
     /// 1 音ずつの探索で、弦ごとに足すコスト（§7.1 の Let Ring）
@@ -423,6 +485,7 @@ impl Engine {
         self.patch = *patch;
         self.rlc.update(patch, self.fs);
         let bend = self.bend * patch.bend_range;
+        let palm = Touch::palm(patch.palm_mute.max(self.palm_cc), patch.palm_position);
         let mut start = 0;
         while start < left.len() {
             let len = BLOCK.min(left.len() - start);
@@ -434,11 +497,24 @@ impl Engine {
                     Some(p) if p.at <= self.clock => {
                         self.pending[s] = None;
                         self.last_pluck[s] = Some(self.clock);
-                        string.set_fret(p.fret);
+                        match p.mute {
+                            Some(at) => {
+                                string.set_fret(0);
+                                string.set_touch(TOUCH_LEFT, Some(Touch::left_hand(patch.scale, at)));
+                            }
+                            None => {
+                                string.set_fret(p.fret);
+                                string.set_touch(TOUCH_LEFT, None);
+                            }
+                        }
+                        string.set_touch(TOUCH_PALM, palm);
                         string.update(patch, bend, self.fs);
                         string.pluck(patch, p.velocity, p.stroke);
                     }
-                    _ => string.update(patch, bend, self.fs),
+                    _ => {
+                        string.set_touch(TOUCH_PALM, palm);
+                        string.update(patch, bend, self.fs);
+                    }
                 }
             }
             let frets = std::array::from_fn(|s| self.strings[s].fret());
@@ -608,6 +684,71 @@ mod tests {
         strike(&mut e, &p, &[57], 0.8);
         strike(&mut e, &p, &[59], 0.8);
         assert_eq!(e.held_notes().iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn unused_strings_inside_a_strum_are_muted() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        // G2 B2 G4 → G のフォーム（320003）の 6・5・1 弦。あいだの 4・3・2 弦はミュート弦として弾かれる
+        for n in [43, 47, 67] {
+            e.note_on(n, 0.8);
+        }
+        e.patch = p;
+        e.resolve();
+        let muted: Vec<bool> = (0..NUM_STRINGS).map(|s| e.pending[s].is_some_and(|q| q.mute.is_some())).collect();
+        assert_eq!(muted, vec![false, true, true, true, false, false]);
+        assert!(e.pending[0].is_some() && e.pending[5].is_some());
+        // ミュート弦は押さえていない（ノートオフの対象にならない）
+        assert_eq!(e.held_notes().iter().flatten().count(), 3);
+        // Mute Amount 0 なら当てない
+        let mut e = Engine::new(48_000.0);
+        for n in [43, 47, 67] {
+            e.note_on(n, 0.8);
+        }
+        e.patch = Patch { mute_amount: 0.0, ..p };
+        e.resolve();
+        assert_eq!(e.pending.iter().flatten().count(), 3);
+    }
+
+    /// ノートを 1 つ弾いて、0.1〜0.6 s のエネルギー
+    fn tail_energy(p: &Patch, note: u8, velocity: f32) -> f32 {
+        let mut e = Engine::new(48_000.0);
+        energy(&mut e, p, 0.01);
+        e.note_on(note, velocity);
+        energy(&mut e, p, 0.1);
+        energy(&mut e, p, 0.5)
+    }
+
+    #[test]
+    fn weak_note_becomes_dead_note() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        // 閾値以下（0.05）はデッドノート。実際に当たる強さ（約 0.6）の普通の音よりずっと早く消える
+        let dead = tail_energy(&p, 52, 0.05);
+        let normal = tail_energy(&p, 52, 0.6);
+        assert!(dead > 0.0 && dead < normal * 0.05, "{dead} vs {normal}");
+        // 閾値 0 なら普通に（ただし弱く）鳴る
+        let off = Patch { dead_note_threshold: 0.0, ..p };
+        let quiet = tail_energy(&off, 52, 0.05);
+        assert!(quiet > dead, "{quiet} vs {dead}");
+    }
+
+    #[test]
+    fn palm_mute_shortens_the_tail() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let open = tail_energy(&p, 40, 0.8);
+        let palm = tail_energy(&Patch { palm_mute: 1.0, ..p }, 40, 0.8);
+        let half = tail_energy(&Patch { palm_mute: 0.5, ..p }, 40, 0.8);
+        assert!(palm < half && half < open, "{palm} {half} {open}");
+        assert!(palm < open * 0.2, "{palm} vs {open}");
+        // CC 20 でも同じように効く
+        let mut e = Engine::new(48_000.0);
+        e.set_palm_mute(1.0);
+        energy(&mut e, &p, 0.01);
+        e.note_on(40, 0.8);
+        energy(&mut e, &p, 0.1);
+        let cc = energy(&mut e, &p, 0.5);
+        assert!((cc / palm - 1.0).abs() < 0.01, "{cc} vs {palm}");
     }
 
     #[test]

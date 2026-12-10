@@ -3,7 +3,7 @@
 弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
 設計は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 今できること（DESIGN §10 の 1〜3）
+## 今できること（DESIGN §10 の 1〜3 と 4 の一部）
 
 - 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
 - 線形のピック（弾く位置・接触幅・剛性・角度）
@@ -12,6 +12,8 @@
   （オープンコード、バレー、パワーコード、弦セットごとのトライアドとセブンス）から最も近いものを選ぶ。Shape Fidelity でフォームを丸ごと鳴らす
 - ストロークの振り子: ホストの拍の位置で表拍はダウン（低い弦から）、裏拍はアップ（高い弦から、少し弱く、ピックの角度が逆）。
   エコノミーピッキング、MIDI チャンネル = 弦番号の指定
+- ミュートの指（弦に触れた点の抵抗とばねを陰的に解く）: ストロークの途中の使わない弦はミュート弦、
+  弱いノート（Dead Note Threshold 以下）はデッドノート。Palm Mute（ノブか CC 20）で手のひらを駒の近くに乗せる
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
@@ -31,6 +33,7 @@ cargo run --release --example render -- renders/fx.wav demo od=1 delay=1 delay_s
 cargo run --release --example render -- renders/a2.wav note 45 0.8 6
 cargo run --release --example render -- renders/fret7.wav note 52 0.8 6 string=5   # 弦を指定
 cargo run --release --example render -- renders/full.wav demo shape_fidelity=1   # 3 音のコードもフォームを丸ごと鳴らす
+cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute=0.5   # パームミュート
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release

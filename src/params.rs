@@ -78,6 +78,14 @@ pub struct VariableGuitarParams {
     pub economy_picking: BoolParam,
     #[id = "chstr"]
     pub channel_strings: BoolParam,
+    #[id = "palm"]
+    pub palm_mute: FloatParam,
+    #[id = "palmpos"]
+    pub palm_position: FloatParam,
+    #[id = "muteamt"]
+    pub mute_amount: FloatParam,
+    #[id = "deadthr"]
+    pub dead_note_threshold: FloatParam,
     #[id = "release"]
     pub release: FloatParam,
     #[id = "bend"]
@@ -234,6 +242,10 @@ impl Default for VariableGuitarParams {
             shape_fidelity: lin_param("Shape Fidelity", 0.0, 0.0, 1.0, "", 2),
             economy_picking: BoolParam::new("Economy Picking", false),
             channel_strings: BoolParam::new("Channel = String", false),
+            palm_mute: lin_param("Palm Mute", 0.0, 0.0, 1.0, "", 2),
+            palm_position: lin_param("Palm Position", 15.0, 2.0, 80.0, " mm", 1),
+            mute_amount: lin_param("Mute Amount", 1.0, 0.0, 2.0, "×", 2),
+            dead_note_threshold: lin_param("Dead Note Threshold", 0.08, 0.0, 0.3, "", 2),
             release: log_param("Release", 0.12, 0.02, 2.0, " s", 2),
             bend_range: lin_param("Bend Range", 2.0, 0.0, 12.0, " st", 0),
 
@@ -333,6 +345,10 @@ impl VariableGuitarParams {
             shape_fidelity: self.shape_fidelity.value(),
             economy_picking: self.economy_picking.value(),
             channel_strings: self.channel_strings.value(),
+            palm_mute: self.palm_mute.value(),
+            palm_position: self.palm_position.value() * 1e-3,
+            mute_amount: self.mute_amount.value(),
+            dead_note_threshold: self.dead_note_threshold.value(),
             release: self.release.value(),
             bend_range: self.bend_range.value(),
 

@@ -15,13 +15,17 @@
 //! q̈_n = … − (2/(nπ)) (ẅ_b + (−1)^{n+1} ẅ_n)
 //! ```
 //!
+//! 指や手のひらが触れているとき（ミュート、excite.rs の `Touch`）は、触れている点に抵抗とばねを置き、
+//! 力 F = −R ẏ(x) − K y(x) を φ_n(x)·F としてモードに返す。点が近くても重くても発散しないよう、
+//! 点どうしを連立させて陰的に解く（行列はモードの数が変わったときだけ作り直す）。
+//!
 //! 端の速度の変化 Δẇ はモードの速度に足す。Δẇ は弦の力に、弦の力は Δẇ に即座に効くので、
 //! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力と出力をどれだけ動かすかの係数
 //! （`Coupling`）をブロックごとに渡し、解いた Δẇ は次のサンプルの頭でモードに足す。
 
 use std::f32::consts::TAU;
 
-use crate::excite::Pluck;
+use crate::excite::{Pluck, Touch};
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
@@ -42,6 +46,13 @@ const SILENCE: f32 = 1e-7;
 /// 偏波（0 = 垂直、1 = 水平）
 const POLS: usize = 2;
 
+/// 弦に触れるもの（左手、右手の手のひら）
+pub const TOUCH_LEFT: usize = 0;
+pub const TOUCH_PALM: usize = 1;
+const TOUCH_SLOTS: usize = 2;
+/// 触れている点の最大数（1 つの Touch につき 2 点）
+const MAX_POINTS: usize = 2 * TOUCH_SLOTS;
+
 /// モードの係数を決める入力。これが変わったときだけ係数を計算し直す
 #[derive(Clone, Copy, PartialEq)]
 struct Inputs {
@@ -50,6 +61,7 @@ struct Inputs {
     released: bool,
     bend: f32,
     fs: f32,
+    touches: [Option<Touch>; TOUCH_SLOTS],
 }
 
 /// Δẇ（駒側 b・ナット側 n）が、そのサンプルの端の力と出力をどれだけ動かすか（偏波ごと）
@@ -94,6 +106,22 @@ pub struct GuitarString {
 
     fret: u8,
     released: bool,
+
+    touches: [Option<Touch>; TOUCH_SLOTS],
+    /// 触れている点ごとのモードの形 sin(k_n x)
+    tphi: [[f32; MAX_MODES]; MAX_POINTS],
+    /// 点ごとの R + K·dt と K
+    td: [f32; MAX_POINTS],
+    tk: [f32; MAX_POINTS],
+    n_points: usize,
+    /// Im z → モードの速度（−ω）と、力 F → Im z の変化（−2 dt / (μ l ω)）
+    tv: [[f32; MAX_MODES]; POLS],
+    ta: [[f32; MAX_MODES]; POLS],
+    /// 2 dt / (μ l)
+    tgain: f32,
+    /// 点どうしを連立させた (I + D G)⁻¹ と、それを作ったときのモードの数
+    tinv: [[f32; MAX_POINTS]; MAX_POINTS],
+    touch_n: usize,
 }
 
 impl GuitarString {
@@ -119,7 +147,22 @@ impl GuitarString {
             props: None,
             fret: 0,
             released: true,
+            touches: [None; TOUCH_SLOTS],
+            tphi: [[0.0; MAX_MODES]; MAX_POINTS],
+            td: [0.0; MAX_POINTS],
+            tk: [0.0; MAX_POINTS],
+            n_points: 0,
+            tv: [[0.0; MAX_MODES]; POLS],
+            ta: [[0.0; MAX_MODES]; POLS],
+            tgain: 0.0,
+            tinv: [[0.0; MAX_POINTS]; MAX_POINTS],
+            touch_n: usize::MAX,
         }
+    }
+
+    /// 指や手のひらを触れさせる / 離す（`TOUCH_LEFT` / `TOUCH_PALM`）。次の `update` で効く
+    pub fn set_touch(&mut self, slot: usize, touch: Option<Touch>) {
+        self.touches[slot] = touch;
     }
 
     pub fn fret(&self) -> u8 {
@@ -152,6 +195,7 @@ impl GuitarString {
         }
         self.n_live = 0;
         self.released = true;
+        self.touches = [None; TOUCH_SLOTS];
     }
 
     fn length(&self, p: &Patch) -> f32 {
@@ -162,7 +206,7 @@ impl GuitarString {
     pub fn update(&mut self, p: &Patch, bend: f32, fs: f32) {
         // 弦に関係しないノブ（音量・演奏・アンプ）が動いても計算し直さない
         let patch = p.string_part();
-        let inputs = Inputs { patch, fret: self.fret, released: self.released, bend, fs };
+        let inputs = Inputs { patch, fret: self.fret, released: self.released, bend, fs, touches: self.touches };
         if self.inputs == Some(inputs) {
             return;
         }
@@ -224,6 +268,95 @@ impl GuitarString {
         }
         self.n_modes = n_modes;
         self.n_live = self.n_live.min(n_modes);
+        self.update_touch(&s, tension, l, fs);
+    }
+
+    /// 触れている点ごとのモードの重みと、抵抗・ばねを計算し直す
+    fn update_touch(&mut self, s: &StringProps, tension: f32, l: f32, fs: f32) {
+        self.n_points = 0;
+        self.touch_n = usize::MAX;
+        // 弦の特性インピーダンス √(Tμ)
+        let z = (tension * s.mu).sqrt();
+        for t in self.touches.into_iter().flatten() {
+            for side in [-0.5, 0.5] {
+                let x = t.x + side * t.width;
+                // 押さえたフレットよりナット側に触れても、鳴っている部分には効かない
+                if x <= 0.0 || x >= l {
+                    continue;
+                }
+                let p = self.n_points;
+                for k in 0..self.n_modes {
+                    let kn = (k + 1) as f32 * std::f32::consts::PI / l;
+                    self.tphi[p][k] = (kn * x).sin();
+                }
+                self.tk[p] = 0.5 * t.stiffness;
+                self.td[p] = 0.5 * t.damping * z + self.tk[p] / fs;
+                self.n_points += 1;
+            }
+        }
+        if self.n_points == 0 {
+            return;
+        }
+        self.tgain = 2.0 / (s.mu * l * fs);
+        for pol in 0..POLS {
+            for k in 0..self.n_modes {
+                let w = self.omega[pol][k] * fs;
+                self.tv[pol][k] = -w;
+                self.ta[pol][k] = if w > 0.0 { -self.tgain / w } else { 0.0 };
+            }
+        }
+    }
+
+    /// 今計算しているモードの範囲で、点どうしを連立させた (I + D G)⁻¹ を作る。
+    /// G_ij = 2 dt/(μ l) Σ φ_i φ_j は、点 j に力をかけたとき点 i の速度がどれだけ変わるか
+    fn prepare_touch(&mut self, n: usize) {
+        let np = self.n_points;
+        let mut a = [[0.0f32; MAX_POINTS]; MAX_POINTS];
+        for i in 0..np {
+            for j in 0..np {
+                let g: f32 = (0..n).map(|k| self.tphi[i][k] * self.tphi[j][k]).sum::<f32>() * self.tgain;
+                a[i][j] = if i == j { 1.0 } else { 0.0 } + self.td[i] * g;
+            }
+        }
+        self.tinv = invert(a, np);
+        self.touch_n = n;
+    }
+
+    /// 触れている点の力を陰的に解いて、モードの速度に返す（1 サンプル分）
+    #[inline]
+    fn apply_touch(&mut self, n: usize) {
+        if self.touch_n != n {
+            self.prepare_touch(n);
+        }
+        let np = self.n_points;
+        for pol in 0..POLS {
+            let mut v = [0.0f32; MAX_POINTS];
+            let mut y = [0.0f32; MAX_POINTS];
+            for k in 0..n {
+                let vk = self.tv[pol][k] * self.zi[pol][k];
+                let yk = self.zr[pol][k];
+                for p in 0..np {
+                    v[p] += self.tphi[p][k] * vk;
+                    y[p] += self.tphi[p][k] * yk;
+                }
+            }
+            // (I + D G) F = −(D v + K y)
+            let mut rhs = [0.0f32; MAX_POINTS];
+            for p in 0..np {
+                rhs[p] = self.td[p] * v[p] + self.tk[p] * y[p];
+            }
+            let mut f = [0.0f32; MAX_POINTS];
+            for i in 0..np {
+                f[i] = -(0..np).map(|j| self.tinv[i][j] * rhs[j]).sum::<f32>();
+            }
+            for k in 0..n {
+                let mut acc = 0.0;
+                for p in 0..np {
+                    acc += self.tphi[p][k] * f[p];
+                }
+                self.zi[pol][k] += self.ta[pol][k] * acc;
+            }
+        }
     }
 
     /// 周波数が変わったら、モードのエネルギー ½mω²|z|² を保つよう振幅を ω_old/ω_new 倍する
@@ -271,6 +404,9 @@ impl GuitarString {
         let mut fnut = [0.0; POLS];
         if n == 0 {
             return (out, fb, fnut);
+        }
+        if self.n_points > 0 {
+            self.apply_touch(n);
         }
         for pol in 0..POLS {
             let zr = &mut self.zr[pol][..n];
@@ -371,9 +507,85 @@ impl GuitarString {
     }
 }
 
+/// 小さな正方行列（左上の `n` × `n`）の逆行列（部分ピボットのガウス・ジョルダン）
+fn invert(mut a: [[f32; MAX_POINTS]; MAX_POINTS], n: usize) -> [[f32; MAX_POINTS]; MAX_POINTS] {
+    let mut inv = [[0.0f32; MAX_POINTS]; MAX_POINTS];
+    for i in 0..n {
+        inv[i][i] = 1.0;
+    }
+    for c in 0..n {
+        let piv = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap();
+        a.swap(c, piv);
+        inv.swap(c, piv);
+        let d = a[c][c];
+        for j in 0..n {
+            a[c][j] /= d;
+            inv[c][j] /= d;
+        }
+        for i in 0..n {
+            if i != c {
+                let m = a[i][c];
+                for j in 0..n {
+                    a[i][j] -= m * a[c][j];
+                    inv[i][j] -= m * inv[c][j];
+                }
+            }
+        }
+    }
+    inv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 弾いてから `secs` 秒進め、モードごとの振幅 |z|（垂直偏波）を返す
+    fn ring(touch: Option<Touch>, fret: u8, secs: f32) -> (Vec<f32>, f32) {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(5);
+        s.set_fret(fret);
+        s.set_touch(TOUCH_LEFT, touch);
+        s.update(&p, 0.0, fs);
+        s.pluck(&p, 0.8, Stroke::Down);
+        let mut energy = 0.0;
+        for _ in 0..(secs * fs / 32.0) as usize {
+            s.update(&p, 0.0, fs);
+            for _ in 0..32 {
+                let y = s.step().0;
+                assert!(y.is_finite());
+                energy += y * y;
+            }
+            s.end_block();
+        }
+        let amps = (0..s.n_modes).map(|k| s.zr[0][k].hypot(s.zi[0][k])).collect();
+        (amps, energy)
+    }
+
+    #[test]
+    fn muted_string_dies_quickly() {
+        let scale = Patch::default().scale;
+        let (open, e_open) = ring(None, 0, 0.3);
+        let (muted, e_muted) = ring(Some(Touch::left_hand(scale, 5.3)), 0, 0.3);
+        assert!(e_muted < e_open * 0.2, "{e_muted} vs {e_open}");
+        assert!(muted[0] < open[0] * 1e-2, "fundamental {} vs {}", muted[0], open[0]);
+    }
+
+    #[test]
+    fn touching_the_middle_leaves_the_octave() {
+        // 12 フレット（弦の中央）に軽く、狭く触れると、奇数次は止まり 2 倍音が残る（ハーモニクス）
+        let scale = Patch::default().scale;
+        let t = Touch { x: scale * 0.5, width: 0.001, damping: 4.0, stiffness: 0.0 };
+        let (amps, _) = ring(Some(t), 0, 0.5);
+        assert!(amps[1] > amps[0] * 20.0, "2nd {} vs 1st {}", amps[1], amps[0]);
+    }
+
+    #[test]
+    fn heavy_touch_stays_finite() {
+        let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5 };
+        let (amps, e) = ring(Some(t), 3, 0.2);
+        assert!(e.is_finite() && amps.iter().all(|a| a.is_finite()));
+    }
 
     #[test]
     fn plucked_string_rings_at_pitch_and_decays() {
