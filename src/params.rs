@@ -243,7 +243,7 @@ impl Default for VariableGuitarParams {
             economy_picking: BoolParam::new("Economy Picking", false),
             channel_strings: BoolParam::new("Channel = String", false),
             palm_mute: lin_param("Palm Mute", 0.0, 0.0, 1.0, "", 2),
-            palm_position: lin_param("Palm Position", 15.0, 2.0, 80.0, " mm", 1),
+            palm_position: lin_param("Palm Position", 10.0, 2.0, 80.0, " mm", 1),
             mute_amount: lin_param("Mute Amount", 1.0, 0.0, 2.0, "×", 2),
             dead_note_threshold: lin_param("Dead Note Threshold", 0.08, 0.0, 0.3, "", 2),
             release: log_param("Release", 0.12, 0.02, 2.0, " s", 2),

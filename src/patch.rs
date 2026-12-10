@@ -184,7 +184,7 @@ impl Default for Patch {
             economy_picking: false,
             channel_strings: false,
             palm_mute: 0.0,
-            palm_position: 0.015,
+            palm_position: 0.010,
             mute_amount: 1.0,
             dead_note_threshold: 0.08,
             release: 0.12,

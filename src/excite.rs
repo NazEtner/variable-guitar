@@ -67,10 +67,15 @@ const PALM_DAMPING: f32 = 20.0;
 const PALM_STIFFNESS: f32 = 1000.0;
 /// 手のひらが触れる幅 [m]
 const PALM_WIDTH: f32 = 0.02;
+/// 左手が触れる点の数（幅の両端）
+pub const LEFT_MUTE_POINTS: usize = 2;
+/// 手のひらが触れる点の数。手のひらは幅いっぱいに当たるので、点を並べて分布した接触に近づける
+/// （2 点だけだと、点のあいだの短い弦が数 kHz で鳴り、強く当てると弦が止められて音程が上がる）
+pub const PALM_POINTS: usize = 6;
 
 /// 指や手のひらが弦に触れている（docs/DESIGN.md §7.7 のミュートの指）。
 ///
-/// 触れている幅の両端の 2 点に、抵抗（ダッシュポット）とばねを置く。
+/// 触れている幅に `points` 点を等間隔に並べ（2 点なら両端）、抵抗（ダッシュポット）とばねを等分して置く。
 /// 力 F = −R·ẏ(x) − K·y(x) を各モードへ φ_n(x)·F として返す（string.rs が陰的に解く）。
 /// 触れた位置が節になるモードはあまり減衰しないので、位置次第でハーモニクスが混じる
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +88,8 @@ pub struct Touch {
     pub damping: f32,
     /// ばねの合計 [N/m]
     pub stiffness: f32,
+    /// 触れている点の数（1 なら中心だけ）
+    pub points: usize,
 }
 
 impl Touch {
@@ -93,6 +100,7 @@ impl Touch {
             width: LEFT_MUTE_WIDTH,
             damping: LEFT_MUTE_DAMPING,
             stiffness: LEFT_MUTE_STIFFNESS,
+            points: LEFT_MUTE_POINTS,
         }
     }
 
@@ -106,6 +114,7 @@ impl Touch {
             width: PALM_WIDTH,
             damping: PALM_DAMPING * a,
             stiffness: PALM_STIFFNESS * a,
+            points: PALM_POINTS,
         })
     }
 }

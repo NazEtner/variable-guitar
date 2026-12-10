@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run --release --example render -- <出力.wav> demo [名前=値 ...]
+//! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
 //! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
@@ -125,6 +126,95 @@ fn demo() -> (Vec<Ev>, f32) {
     (ev, t * spb)
 }
 
+/// パワーコードとミュートのリフ（パームミュートの刻み、デッドノート、ミュート弦、開放のパワーコード）
+fn rock() -> (Vec<Ev>, f32, f32) {
+    let bpm = ROCK_BPM;
+    let mut ev: Vec<Ev> = vec![];
+    let e5: &[u8] = &[40, 47, 52];
+    let g5: &[u8] = &[43, 50, 55];
+    let a5: &[u8] = &[45, 52, 57];
+    let c5: &[u8] = &[48, 55, 60];
+    let d5: &[u8] = &[50, 57, 62];
+    let b5: &[u8] = &[47, 54, 59];
+    let chord = |ev: &mut Vec<Ev>, t: f32, len: f32, c: &[u8], v: f32| {
+        for &n in c {
+            ev.push((t, len, n, v));
+        }
+    };
+    let mut t = 0.0;
+
+    // 1. 6 弦開放のパームミュートの刻み（8 分）。各小節の最後でパワーコードを開放で鳴らす
+    for bar in 0..4 {
+        for i in 0..6 {
+            ev.push((t, 0.0, PALM, 0.8));
+            ev.push((t, 0.4, 40, if i % 2 == 0 { 0.9 } else { 0.7 }));
+            t += 0.5;
+        }
+        ev.push((t, 0.0, PALM, 0.0));
+        let c = if bar % 2 == 0 { g5 } else { a5 };
+        chord(&mut ev, t, 0.95, c, 0.95);
+        t += 1.0;
+    }
+
+    // 2. ギャロップ（8 分 + 16 分 ×2）をパームミュートで、E5 → G5 → A5 → E5
+    ev.push((t, 0.0, PALM, 0.6));
+    for c in [e5, e5, g5, a5] {
+        for _ in 0..4 {
+            chord(&mut ev, t, 0.45, c, 0.9);
+            chord(&mut ev, t + 0.5, 0.2, c, 0.65);
+            chord(&mut ev, t + 0.75, 0.2, c, 0.7);
+            t += 1.0;
+        }
+    }
+    ev.push((t, 0.0, PALM, 0.0));
+
+    // 3. 開放のパワーコードを伸ばす: E5 → C5 → D5 → B5
+    for c in [e5, c5, d5, b5] {
+        chord(&mut ev, t, 1.9, c, 0.9);
+        t += 2.0;
+    }
+
+    // 4. 16 分のカッティング: アクセントだけ鳴らし、ほかはデッドノート（弱いベロシティ）でチャカチャカ
+    let acc = [0, 3, 6, 10, 12];
+    for c in [a5, g5, a5, e5] {
+        for i in 0..16 {
+            let b = i as f32 * 0.25;
+            let a = acc.contains(&i);
+            chord(&mut ev, t + b, if a { 0.22 } else { 0.12 }, c, if a { 0.85 } else { 0.05 });
+        }
+        t += 4.0;
+    }
+
+    // 5. 8 分のパンクの刻み: 前半はパームミュート、後半は開放
+    for (k, c) in [e5, e5, c5, d5].iter().enumerate() {
+        ev.push((t, 0.0, PALM, if k < 2 { 0.7 } else { 0.0 }));
+        for i in 0..8 {
+            chord(&mut ev, t + i as f32 * 0.5, 0.42, c, if i % 2 == 0 { 0.9 } else { 0.75 });
+        }
+        t += 4.0;
+    }
+    ev.push((t, 0.0, PALM, 0.0));
+
+    // 6. パームミュートの単音リフ → 締めの E5 を伸ばす
+    let riff = [40, 40, 43, 40, 45, 40, 46, 45];
+    for _ in 0..2 {
+        for (i, &n) in riff.iter().enumerate() {
+            ev.push((t, 0.0, PALM, if i % 2 == 0 { 0.8 } else { 0.0 }));
+            ev.push((t, 0.4, n, 0.85));
+            t += 0.5;
+        }
+    }
+    ev.push((t, 0.0, PALM, 0.0));
+    chord(&mut ev, t, 6.0, &[40, 47, 52, 55, 59, 64], 1.0);
+    t += 7.0;
+
+    let spb = 60.0 / bpm;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, t * spb, bpm)
+}
+
+const ROCK_BPM: f32 = 132.0;
+
 fn main() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
@@ -134,15 +224,19 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
     }
-    let (events, secs, rest) = match a[2].as_str() {
+    let (events, secs, rest, bpm) = match a[2].as_str() {
         "demo" => {
             let (e, s) = demo();
-            (e, s, 3)
+            (e, s, 3, BPM)
+        }
+        "rock" => {
+            let (e, s, bpm) = rock();
+            (e, s, 3, bpm)
         }
         "note" => {
             let note: u8 = a.get(3).and_then(|s| s.parse().ok()).expect(usage);
@@ -150,7 +244,7 @@ fn main() {
             let secs = a.get(5).and_then(|s| s.parse().ok());
             let n = if secs.is_some() { 6 } else { 5 };
             let secs = secs.unwrap_or(6.0);
-            (vec![(0.05, secs, note, vel)], secs, n)
+            (vec![(0.05, secs, note, vel)], secs, n, BPM)
         }
         _ => {
             eprintln!("{usage}");
@@ -262,8 +356,8 @@ fn main() {
         let (mut l, mut r) = ([0.0f32; 32], [0.0f32; 32]);
         e.render(&patch, &mut l, &mut r);
     }
-    // デモは 100 BPM で、0 拍目から再生している（ディレイの音価とストロークの向きに使う）
-    e.set_transport(BPM, Some(0.0));
+    // 0 拍目から再生している（ディレイの音価とストロークの向きに使う）
+    e.set_transport(bpm, Some(0.0));
     let started = std::time::Instant::now();
     let mut i = 0;
     let mut next = 0;

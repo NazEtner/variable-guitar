@@ -25,7 +25,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::excite::{Pluck, Touch};
+use crate::excite::{Pluck, Touch, LEFT_MUTE_POINTS, PALM_POINTS};
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
@@ -50,8 +50,8 @@ const POLS: usize = 2;
 pub const TOUCH_LEFT: usize = 0;
 pub const TOUCH_PALM: usize = 1;
 const TOUCH_SLOTS: usize = 2;
-/// 触れている点の最大数（1 つの Touch につき 2 点）
-const MAX_POINTS: usize = 2 * TOUCH_SLOTS;
+/// 触れている点の最大数（左手と手のひら）
+const MAX_POINTS: usize = LEFT_MUTE_POINTS + PALM_POINTS;
 
 /// モードの係数を決める入力。これが変わったときだけ係数を計算し直す
 #[derive(Clone, Copy, PartialEq)]
@@ -278,7 +278,12 @@ impl GuitarString {
         // 弦の特性インピーダンス √(Tμ)
         let z = (tension * s.mu).sqrt();
         for t in self.touches.into_iter().flatten() {
-            for side in [-0.5, 0.5] {
+            let np = t.points.max(1);
+            for i in 0..np {
+                if self.n_points == MAX_POINTS {
+                    break;
+                }
+                let side = if np == 1 { 0.0 } else { i as f32 / (np - 1) as f32 - 0.5 };
                 let x = t.x + side * t.width;
                 // 押さえたフレットよりナット側に触れても、鳴っている部分には効かない
                 if x <= 0.0 || x >= l {
@@ -289,8 +294,8 @@ impl GuitarString {
                     let kn = (k + 1) as f32 * std::f32::consts::PI / l;
                     self.tphi[p][k] = (kn * x).sin();
                 }
-                self.tk[p] = 0.5 * t.stiffness;
-                self.td[p] = 0.5 * t.damping * z + self.tk[p] / fs;
+                self.tk[p] = t.stiffness / np as f32;
+                self.td[p] = t.damping / np as f32 * z + self.tk[p] / fs;
                 self.n_points += 1;
             }
         }
@@ -575,14 +580,14 @@ mod tests {
     fn touching_the_middle_leaves_the_octave() {
         // 12 フレット（弦の中央）に軽く、狭く触れると、奇数次は止まり 2 倍音が残る（ハーモニクス）
         let scale = Patch::default().scale;
-        let t = Touch { x: scale * 0.5, width: 0.001, damping: 4.0, stiffness: 0.0 };
+        let t = Touch { x: scale * 0.5, width: 0.001, damping: 4.0, stiffness: 0.0, points: 2 };
         let (amps, _) = ring(Some(t), 0, 0.5);
         assert!(amps[1] > amps[0] * 20.0, "2nd {} vs 1st {}", amps[1], amps[0]);
     }
 
     #[test]
     fn heavy_touch_stays_finite() {
-        let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5 };
+        let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5, points: 2 };
         let (amps, e) = ring(Some(t), 3, 0.2);
         assert!(e.is_finite() && amps.iter().all(|a| a.is_finite()));
     }
