@@ -13,6 +13,8 @@ pub struct Patch {
     pub core_ratio: f32,
     /// スケール長 [m]
     pub scale: f32,
+    /// 張力変調の強さ（0.25 = 実物、0 = なし、1 = 4 倍）
+    pub tension_mod: f32,
     /// 弦の密度 [kg/m³]
     pub density: f32,
     /// ヤング率 [Pa]
@@ -153,6 +155,7 @@ impl Default for Patch {
             gauge_tracking: 1.0,
             core_ratio: 1.0,
             scale: 0.648,
+            tension_mod: 0.25,
             density: 7850.0,
             youngs: 200e9,
             internal_loss: 0.1,

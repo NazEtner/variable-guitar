@@ -44,6 +44,8 @@ pub struct StringProps {
     /// 開放弦の非調和係数 B = π³ E d_core⁴ / (64 T L²)
     pub b_open: f32,
     pub wound: bool,
+    /// 伸びに対する剛性 E·A_core [N]（巻弦はコアだけが受け持つ。張力変調に使う）
+    pub axial: f32,
 }
 
 /// 弦 `idx`（0 = 1 弦）の物理量。張力は開放弦の音高 `f_open` [Hz] を保つように決める
@@ -60,7 +62,8 @@ pub fn string_props(p: &Patch, idx: usize, f_open: f32) -> StringProps {
     let tension = mu * (2.0 * p.scale * f_open).powi(2);
     let d_core = diameter * core;
     let b_open = PI.powi(3) * p.youngs * d_core.powi(4) / (64.0 * tension * p.scale * p.scale);
-    StringProps { diameter, mu, tension, b_open, wound }
+    let axial = p.youngs * PI * d_core * d_core * 0.25;
+    StringProps { diameter, mu, tension, b_open, wound, axial }
 }
 
 /// 第 n 部分音の周波数 / 基本周波数。剛性があっても基本周波数は動かさない（§0「音高は変えない」）

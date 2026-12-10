@@ -18,6 +18,8 @@ pub struct VariableGuitarParams {
     pub core_ratio: FloatParam,
     #[id = "scale"]
     pub scale: FloatParam,
+    #[id = "tmod"]
+    pub tension_mod: FloatParam,
     #[id = "dens"]
     pub density: FloatParam,
     #[id = "young"]
@@ -211,6 +213,7 @@ impl Default for VariableGuitarParams {
             gauge_tracking: lin_param("Gauge Tracking", 1.0, 0.0, 1.0, "", 2),
             core_ratio: lin_param("Core Ratio", 1.0, 0.3, 1.0, "", 2),
             scale: log_param("Scale", 0.648, 0.2, 2.0, " m", 3),
+            tension_mod: lin_param("Tension Mod", 0.25, 0.0, 1.0, "", 2),
             density: log_param("Density", 7850.0, 100.0, 20_000.0, " kg/m³", 0),
             youngs: log_param("Young's Modulus", 200.0, 1.0, 1000.0, " GPa", 1),
             internal_loss: log_param("Internal Loss", 0.1, 0.001, 1.0, "", 3),
@@ -315,6 +318,7 @@ impl VariableGuitarParams {
             gauge_tracking: self.gauge_tracking.value(),
             core_ratio: self.core_ratio.value(),
             scale: self.scale.value(),
+            tension_mod: self.tension_mod.value(),
             density: self.density.value(),
             youngs: self.youngs.value() * 1e9,
             internal_loss: self.internal_loss.value(),

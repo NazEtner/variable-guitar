@@ -7,6 +7,9 @@
 //! 弦長（押弦）や素材のノブが変わったら、ブロックの頭で周波数・減衰・重みを差し替える。
 //! 状態 z はそのまま残るので、鳴っている最中に動かしても波形は途切れない。
 //!
+//! 振幅が大きいと弦が伸びて張力が上がり、全部の部分音が少し高くなる（張力変調、docs/DESIGN.md §2）。
+//! ブロックごとにモードの振幅から ΔT を求め、回転の角度だけを √(1 + ΔT/T) 倍に掛け直す。
+//!
 //! 両端は駒とナット（フレット）で、どちらも少し動く（body.rs）。弦は端に力
 //! F = T·∂y/∂x を返し、端が動いた分はモードへの強制として受け取る:
 //!
@@ -42,6 +45,10 @@ const MAX_FREQ: f32 = 18_000.0;
 /// 共振から外れたところの駒の抵抗分（Bridge Mobility に対する割合）。
 /// 時間領域で持つボディのモード（body.rs）の外にある、たくさんのモードの損失をまとめたもの
 const RESIDUAL_MOBILITY: f32 = 0.3;
+/// 張力変調の比がこれ以上動いたときだけ、モードの回転を掛け直す（約 0.035 セント）
+const TENSION_MOD_STEP: f32 = 2e-5;
+/// Tension Mod のノブのこの値が実物の張力変調
+const TENSION_MOD_REAL: f32 = 0.25;
 /// これより小さい出力しか出さないモードは計算を省く
 const SILENCE: f32 = 1e-7;
 
@@ -107,6 +114,12 @@ pub struct GuitarString {
     pr: [[f32; MAX_MODES]; POLS],
     pi: [[f32; MAX_MODES]; POLS],
     omega: [[f32; MAX_MODES]; POLS],
+    /// 回転の半径 r_n（1 サンプルの減衰）。張力変調で角度だけ掛け直すときに使う
+    radius: [[f32; MAX_MODES]; POLS],
+    /// |z_n|² → ΔT/T: E A_core k_n² / (8 T)
+    tm_coef: [f32; MAX_MODES],
+    /// 今の回転に掛かっている張力変調の比 √(1 + ΔT/T)
+    tm_applied: f32,
     /// 出力への重み（ピックアップ × 角周波数 × 偏波の感度）
     w: [[f32; MAX_MODES]; POLS],
     /// 端の速度の変化 → Im z（駒側・ナット側）: 2/(nπ ω_n)、ナット側は (−1)^{n+1} を掛ける
@@ -167,6 +180,9 @@ impl GuitarString {
             pr: [[0.0; MAX_MODES]; POLS],
             pi: [[0.0; MAX_MODES]; POLS],
             omega: [[0.0; MAX_MODES]; POLS],
+            radius: [[0.0; MAX_MODES]; POLS],
+            tm_coef: [0.0; MAX_MODES],
+            tm_applied: 1.0,
             w: [[0.0; MAX_MODES]; POLS],
             cb: [[0.0; MAX_MODES]; POLS],
             cn: [[0.0; MAX_MODES]; POLS],
@@ -249,6 +265,7 @@ impl GuitarString {
         let patch = p.string_part();
         let inputs = Inputs { patch, fret: self.fret, released: self.released, bend, fs, touches: self.touches };
         if self.inputs == Some(inputs) {
+            self.modulate_tension(p.tension_mod);
             return;
         }
         let props_changed = self.inputs.is_none_or(|old| old.patch != patch);
@@ -286,6 +303,7 @@ impl GuitarString {
             let sign = if n % 2 == 1 { 1.0 } else { -1.0 };
             self.kb[k] = tension * kn;
             self.kn[k] = tension * kn * sign;
+            self.tm_coef[k] = s.axial * kn * kn / (8.0 * tension);
             // 指で止めると高い部分音ほど早く消える
             let release = release_rate * (1.0 + f / 2000.0);
             let weight = pickup::mixed_weight(p, l, n);
@@ -310,6 +328,38 @@ impl GuitarString {
         self.n_modes = n_modes;
         self.n_live = self.n_live.min(n_modes);
         self.update_touch(&s, tension, l, fs);
+        // set_mode は張力変調のない角度を書いたので、掛け直す
+        self.tm_applied = 1.0;
+        self.modulate_tension(p.tension_mod);
+    }
+
+    /// 張力変調: 今の振幅から ΔT/T を求め、全モードの回転の角度を √(1 + ΔT/T) 倍にする。
+    /// 2 乗は 1 周期で平均した |z|²/2 を使う（|z| は振幅）ので、音程はゆっくり動く
+    fn modulate_tension(&mut self, amount: f32) {
+        let scale = amount.max(0.0) / TENSION_MOD_REAL;
+        let mut x = 0.0;
+        if scale > 0.0 {
+            for k in 0..self.n_live {
+                let mut a2 = 0.0;
+                for pol in 0..POLS {
+                    a2 += self.zr[pol][k] * self.zr[pol][k] + self.zi[pol][k] * self.zi[pol][k];
+                }
+                x += self.tm_coef[k] * a2;
+            }
+        }
+        let g = (1.0 + scale * x).sqrt();
+        if (g - self.tm_applied).abs() < TENSION_MOD_STEP {
+            return;
+        }
+        self.tm_applied = g;
+        for pol in 0..POLS {
+            for k in 0..self.n_modes {
+                let (sn, cs) = (self.omega[pol][k] * g).sin_cos();
+                let r = self.radius[pol][k];
+                self.pr[pol][k] = r * cs;
+                self.pi[pol][k] = r * sn;
+            }
+        }
     }
 
     /// 触れている点ごとのモードの重みと、抵抗・ばねを計算し直す
@@ -417,6 +467,7 @@ impl GuitarString {
             self.zi[pol][k] *= g;
         }
         self.omega[pol][k] = omega;
+        self.radius[pol][k] = r;
         let (sn, cs) = omega.sin_cos();
         self.pr[pol][k] = r * cs;
         self.pi[pol][k] = r * sn;
@@ -739,6 +790,44 @@ mod tests {
     fn brightness(x: &[f32]) -> f32 {
         let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
         rms(&d) / rms(x)
+    }
+
+    /// 弾いてから `secs` 秒ごとの張力変調の比（6 弦開放、ベロシティ 1）
+    fn tension_ratio(amount: f32, times: &[f32]) -> Vec<f32> {
+        let fs = 48_000.0;
+        let p = Patch { tension_mod: amount, ..Patch::default() };
+        let mut s = GuitarString::new(5);
+        s.set_fret(0);
+        s.update(&p, 0.0, fs);
+        s.pluck(&p, 1.0, Stroke::Down);
+        let mut out = vec![];
+        let mut t = 0.0;
+        for &target in times {
+            while t < target {
+                s.update(&p, 0.0, fs);
+                for _ in 0..32 {
+                    s.step();
+                }
+                s.end_block();
+                t += 32.0 / fs;
+            }
+            out.push(s.tm_applied);
+        }
+        out
+    }
+
+    #[test]
+    fn tension_modulation_glides_down() {
+        let cents = |g: f32| 1200.0 * g.log2();
+        let real = tension_ratio(0.25, &[0.05, 0.5, 3.0]);
+        // 弾いた直後は数セント高く、減衰とともに戻る
+        assert!((2.0..15.0).contains(&cents(real[0])), "{} cents", cents(real[0]));
+        assert!(real[1] < real[0] && cents(real[2]) < 0.5, "{real:?}");
+        // ノブは物理の値に掛ける倍率（1 で 4 倍）、0 で切れる
+        let strong = tension_ratio(1.0, &[0.05]);
+        let ratio = (strong[0] - 1.0) / (real[0] - 1.0);
+        assert!((3.0..5.0).contains(&ratio), "{ratio}");
+        assert_eq!(tension_ratio(0.0, &[0.05]), vec![1.0]);
     }
 
     #[test]

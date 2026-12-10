@@ -287,6 +287,7 @@ fn main() {
             "gauge_tracking" => p.gauge_tracking = v,
             "core_ratio" => p.core_ratio = v,
             "scale" => p.scale = v,
+            "tension_mod" => p.tension_mod = v,
             "density" => p.density = v,
             "youngs" => p.youngs = v,
             "internal_loss" => p.internal_loss = v,
