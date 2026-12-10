@@ -2,7 +2,8 @@
 //!
 //! 垂直・水平の 2 偏波それぞれに最大 `MAX_MODES` の減衰複素位相子を持つ。
 //! z_n の実部が変位、虚部が −速度/ω で、毎サンプル z_n ← p_n z_n（p = e^{−σ/fs + iω/fs}）と回す。
-//! 出力は弦の速度をピックアップの重み φ_n(x_p) で足したもの。
+//! 出力は、ピックアップの上の弦の変位と速度（モード和）を磁束の非線形に通したもの（pickup.rs の `Flux`）。
+//! 磁石の引力は垂直偏波の周波数を少し下げる（ストラタイティス、docs/DESIGN.md §5）。
 //!
 //! 弦長（押弦）や素材のノブが変わったら、ブロックの頭で周波数・減衰・重みを差し替える。
 //! 状態 z はそのまま残るので、鳴っている最中に動かしても波形は途切れない。
@@ -26,8 +27,9 @@
 //! 弦を押し、押し込みの深さに届いたら力を余弦の形で抜いて離す（docs/DESIGN.md §4）。
 //!
 //! 端の速度の変化 Δẇ はモードの速度に足す。Δẇ は弦の力に、弦の力は Δẇ に即座に効くので、
-//! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力と出力をどれだけ動かすかの係数
+//! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力をどれだけ動かすかの係数
 //! （`Coupling`）をブロックごとに渡し、解いた Δẇ は次のサンプルの頭でモードに足す。
+//! 出力は Δẇ を足し終えた状態から求めるので、1 サンプル遅れて出る（Δẇ を含めて非線形に通せるように）。
 
 use std::f32::consts::TAU;
 
@@ -36,7 +38,7 @@ use crate::pickup::sinc;
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
-use crate::pickup;
+use crate::pickup::{self, Flux};
 
 pub const MAX_MODES: usize = 256;
 /// ナイキストの手前でモードをミュートする（DESIGN §1: 0.45·fs、上限 18 kHz）
@@ -51,6 +53,10 @@ const TENSION_MOD_STEP: f32 = 2e-5;
 const TENSION_MOD_REAL: f32 = 0.25;
 /// これより小さい出力しか出さないモードは計算を省く
 const SILENCE: f32 = 1e-7;
+/// 磁石の引力で下げる垂直偏波の周波数の下限（元の周波数に対する比の 2 乗。比で 5 %）
+const MIN_PULLED_RATIO2: f32 = 0.0025;
+/// ピックアップの数（ブリッジ側・ネック側）
+const PICKUPS: usize = 2;
 
 /// 偏波（0 = 垂直、1 = 水平）
 const POLS: usize = 2;
@@ -94,7 +100,7 @@ struct Inputs {
     touches: [Option<Touch>; TOUCH_SLOTS],
 }
 
-/// Δẇ（駒側 b・ナット側 n）が、そのサンプルの端の力と出力をどれだけ動かすか（偏波ごと）
+/// Δẇ（駒側 b・ナット側 n）が、そのサンプルの端の力をどれだけ動かすか（偏波ごと）
 #[derive(Clone, Copy, Default)]
 pub struct Coupling {
     /// 駒の力 / Δẇ_b, 駒の力 / Δẇ_n, ナットの力 / Δẇ_b, ナットの力 / Δẇ_n
@@ -102,9 +108,6 @@ pub struct Coupling {
     pub bn: [f32; POLS],
     pub nb: [f32; POLS],
     pub nn: [f32; POLS],
-    /// 出力 / Δẇ_b, 出力 / Δẇ_n
-    pub ob: [f32; POLS],
-    pub on: [f32; POLS],
 }
 
 pub struct GuitarString {
@@ -120,8 +123,15 @@ pub struct GuitarString {
     tm_coef: [f32; MAX_MODES],
     /// 今の回転に掛かっている張力変調の比 √(1 + ΔT/T)
     tm_applied: f32,
-    /// 出力への重み（ピックアップ × 角周波数 × 偏波の感度）
-    w: [[f32; MAX_MODES]; POLS],
+    /// ピックアップごとの、Re z → 変位 [m] の重み（開口とコイルの幅で平均したモードの形）
+    pu_y: [[f32; MAX_MODES]; PICKUPS],
+    /// ピックアップごと・偏波ごとの、Im z → 速度の重み（−φ·f、単位をそろえるため kHz で）
+    pu_v: [[[f32; MAX_MODES]; POLS]; PICKUPS],
+    /// ピックアップを出力に混ぜる割合（0 なら計算しない）
+    pu_mix: [f32; PICKUPS],
+    flux: Flux,
+    /// 水平の変位をポールピースへ近づく向きに混ぜる割合（Polar Sensitivity）
+    polar: f32,
     /// 端の速度の変化 → Im z（駒側・ナット側）: 2/(nπ ω_n)、ナット側は (−1)^{n+1} を掛ける
     cb: [[f32; MAX_MODES]; POLS],
     cn: [[f32; MAX_MODES]; POLS],
@@ -183,7 +193,11 @@ impl GuitarString {
             radius: [[0.0; MAX_MODES]; POLS],
             tm_coef: [0.0; MAX_MODES],
             tm_applied: 1.0,
-            w: [[0.0; MAX_MODES]; POLS],
+            pu_y: [[0.0; MAX_MODES]; PICKUPS],
+            pu_v: [[[0.0; MAX_MODES]; POLS]; PICKUPS],
+            pu_mix: [0.0; PICKUPS],
+            flux: Flux::default(),
+            polar: 0.0,
             cb: [[0.0; MAX_MODES]; POLS],
             cn: [[0.0; MAX_MODES]; POLS],
             kb: [0.0; MAX_MODES],
@@ -289,6 +303,15 @@ impl GuitarString {
         let residual = tension / l * p.bridge_mobility * RESIDUAL_MOBILITY;
 
         let f_max = (MAX_FREQ_RATIO * fs).min(MAX_FREQ);
+        let pickups = pickup::pickups(p);
+        self.flux = Flux::new(p);
+        self.polar = p.polar;
+        for (j, &(_, mix)) in pickups.iter().enumerate() {
+            self.pu_mix[j] = mix;
+        }
+        // 磁石の負のばね → 垂直偏波の ω² を下げる量: 2 K_m / (μ l)（選んでいないピックアップの磁石も引く）
+        let area = s.mu / p.density.max(1.0);
+        let pull = 2.0 * pickup::magnet_stiffness(p, area) / (s.mu * l);
         let mut n_modes = 0;
         for k in 0..MAX_MODES {
             let n = k + 1;
@@ -306,14 +329,19 @@ impl GuitarString {
             self.tm_coef[k] = s.axial * kn * kn / (8.0 * tension);
             // 指で止めると高い部分音ほど早く消える
             let release = release_rate * (1.0 + f / 2000.0);
-            let weight = pickup::mixed_weight(p, l, n);
+            let pulled: f32 = pickups.iter().map(|&(x, _)| pickup::pull_weight(p, x, l, n)).sum();
+            let ratio2 = (1.0 - pull * pulled / (TAU * f).powi(2)).max(MIN_PULLED_RATIO2);
             for pol in 0..POLS {
-                let sens = if pol == 0 { 1.0 } else { p.polar };
-                let omega = TAU * f / fs;
+                let f_pol = if pol == 0 { f * ratio2.sqrt() } else { f };
+                let omega = TAU * f_pol / fs;
                 let r = (-(sigma + release) / fs).exp();
                 self.set_mode(pol, k, omega, r);
-                // 出力は速度 = −ω·Im z。単位をそろえるため kHz で掛ける
-                self.w[pol][k] = -weight * sens * f * 1e-3;
+                for (j, &(x, _)) in pickups.iter().enumerate() {
+                    let phi = pickup::mode_weight(p, x, l, n);
+                    self.pu_y[j][k] = phi;
+                    // 速度 = −ω·Im z。単位をそろえるため kHz で掛ける
+                    self.pu_v[j][pol][k] = -phi * f_pol * 1e-3;
+                }
                 let c = 2.0 / (n as f32 * std::f32::consts::PI * TAU * f);
                 self.cb[pol][k] = c;
                 self.cn[pol][k] = c * sign;
@@ -575,33 +603,61 @@ impl GuitarString {
         if self.pick.is_some() {
             self.apply_pick(n);
         }
+        // ピックアップの上の変位と速度 [ピックアップ][偏波]（Δẇ を足し終えた、回す前の状態から）
+        let mut y = [[0.0; POLS]; PICKUPS];
+        let mut v = [[0.0; POLS]; PICKUPS];
+        let both = self.pu_mix[0] > 0.0 && self.pu_mix[1] > 0.0;
+        let one = if self.pu_mix[0] > 0.0 { 0 } else { 1 };
         for pol in 0..POLS {
             let zr = &mut self.zr[pol][..n];
             let zi = &mut self.zi[pol][..n];
             let pr = &self.pr[pol][..n];
             let pi = &self.pi[pol][..n];
-            let w = &self.w[pol][..n];
             let cb = &self.cb[pol][..n];
             let cn = &self.cn[pol][..n];
             let kb = &self.kb[..n];
             let kn = &self.kn[..n];
             let (db, dn) = (self.pending_b[pol], self.pending_n[pol]);
-            let (mut acc, mut ab, mut an) = (0.0, 0.0, 0.0);
+            let (mut ab, mut an) = (0.0, 0.0);
+            let (wy0, wv0) = (&self.pu_y[one][..n], &self.pu_v[one][pol][..n]);
+            let (wy1, wv1) = (&self.pu_y[1][..n], &self.pu_v[1][pol][..n]);
+            let (mut y0, mut v0, mut y1, mut v1) = (0.0, 0.0, 0.0, 0.0);
             for k in 0..n {
                 // 前のサンプルの回転のあとに Δẇ を足していたことにする
                 let d = cb[k] * db + cn[k] * dn;
                 let a = zr[k] - pi[k] * d;
                 let b = zi[k] + pr[k] * d;
+                y0 += wy0[k] * a;
+                v0 += wv0[k] * b;
+                if both {
+                    y1 += wy1[k] * a;
+                    v1 += wv1[k] * b;
+                }
                 let (ra, rb) = (pr[k] * a - pi[k] * b, pr[k] * b + pi[k] * a);
                 zr[k] = ra;
                 zi[k] = rb;
-                acc += w[k] * rb;
                 ab += kb[k] * ra;
                 an += kn[k] * ra;
             }
-            out += acc;
+            if both {
+                y[0][pol] = y0;
+                v[0][pol] = v0;
+                y[1][pol] = y1;
+                v[1][pol] = v1;
+            } else {
+                y[one][pol] = y0;
+                v[one][pol] = v0;
+            }
             fb[pol] = ab;
             fnut[pol] = an;
+        }
+        for j in 0..PICKUPS {
+            let mix = self.pu_mix[j];
+            if mix > 0.0 {
+                let [yv, yh] = y[j];
+                let [vv, vh] = v[j];
+                out += mix * self.flux.output(yv + self.polar * yh, yh, vv + self.polar * vh, vh);
+            }
         }
         (out, fb, fnut)
     }
@@ -636,15 +692,13 @@ impl GuitarString {
         let mut c = Coupling::default();
         for pol in 0..POLS {
             for k in 0..self.n_live {
-                // Δẇ で Re z が −pi·c·Δẇ、Im z が pr·c·Δẇ 動く
-                let (pr, pi) = (self.pr[pol][k], self.pi[pol][k]);
+                // Δẇ で Re z が −pi·c·Δẇ 動く
+                let pi = self.pi[pol][k];
                 let (cb, cn) = (self.cb[pol][k], self.cn[pol][k]);
                 c.bb[pol] -= self.kb[k] * pi * cb;
                 c.bn[pol] -= self.kb[k] * pi * cn;
                 c.nb[pol] -= self.kn[k] * pi * cb;
                 c.nn[pol] -= self.kn[k] * pi * cn;
-                c.ob[pol] += self.w[pol][k] * pr * cb;
-                c.on[pol] += self.w[pol][k] * pr * cn;
             }
         }
         c
@@ -828,6 +882,65 @@ mod tests {
         let ratio = (strong[0] - 1.0) / (real[0] - 1.0);
         assert!((3.0..5.0).contains(&ratio), "{ratio}");
         assert_eq!(tension_ratio(0.0, &[0.05]), vec![1.0]);
+    }
+
+    /// 弦 `idx` をフレット `fret` で押さえたときの、第 n モードの垂直 / 水平の周波数の比
+    fn pulled_ratio(p: &Patch, idx: usize, fret: u8, n: usize) -> f32 {
+        let mut s = GuitarString::new(idx);
+        s.set_fret(fret);
+        s.update(p, 0.0, 48_000.0);
+        s.omega[0][n - 1] / s.omega[1][n - 1]
+    }
+
+    #[test]
+    fn magnet_detunes_the_vertical_polarization() {
+        let p = Patch::default();
+        // 6 弦 12 フレット: ネックのピックアップ（0.25）は基本音の腹の上にある
+        let low = pulled_ratio(&p, 5, 12, 1);
+        let beat = 164.8 * (1.0 - low);
+        assert!((0.1..2.0).contains(&beat), "{beat} Hz");
+        // 細い 1 弦はほとんど引かれない
+        let high = pulled_ratio(&p, 0, 12, 1);
+        assert!(1.0 - high < (1.0 - low) * 0.2, "{high} vs {low}");
+        // 近づけて強くすると大きくずれ、磁石がなければずれない
+        let strong = Patch { magnet: 4.0, pickup_height: 1.2e-3, ..p };
+        assert!(1.0 - pulled_ratio(&strong, 5, 12, 1) > (1.0 - low) * 5.0);
+        assert_eq!(pulled_ratio(&Patch { magnet: 0.0, ..p }, 5, 12, 1), 1.0);
+    }
+
+    #[test]
+    fn attack_distortion_cleans_up_as_it_decays() {
+        // ピックアップを詰めると、振幅の大きいアタックほど偶数次が増える。比べる相手は遠いピックアップ（ほぼ線形）
+        let fs = 48_000.0;
+        let render = |h: f32, v: f32| {
+            let p = Patch { pickup_height: h, magnet: 0.0, ..Patch::default() };
+            let mut s = GuitarString::new(5);
+            s.set_fret(5);
+            s.update(&p, 0.0, fs);
+            s.pluck(&p, v, Stroke::Down);
+            let mut out = vec![];
+            for _ in 0..(1.0 * fs / 32.0) as usize {
+                s.update(&p, 0.0, fs);
+                for _ in 0..32 {
+                    out.push(s.step().0);
+                }
+                s.end_block();
+            }
+            out
+        };
+        // 遠いピックアップ（ほぼ線形）の出力との差。どちらも RMS でそろえて比べる
+        let residual = |h: f32, v: f32, from: usize, to: usize| {
+            let near = render(h, v);
+            let far = render(15e-3, v);
+            let (a, b) = (&near[from..to], &far[from..to]);
+            let (ra, rb) = (rms(a), rms(b));
+            rms(&a.iter().zip(b).map(|(x, y)| x / ra - y / rb).collect::<Vec<_>>())
+        };
+        let soft = residual(1.0e-3, 0.3, 0, 2400);
+        let hard = residual(1.0e-3, 1.0, 0, 2400);
+        let hard_late = residual(1.0e-3, 1.0, 43_200, 48_000);
+        assert!(hard > soft * 1.5, "soft {soft}, hard {hard}");
+        assert!(hard_late < hard * 0.5, "late {hard_late}, hard {hard}");
     }
 
     #[test]

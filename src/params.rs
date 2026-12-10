@@ -62,6 +62,10 @@ pub struct VariableGuitarParams {
     pub aperture: FloatParam,
     #[id = "polar"]
     pub polar: FloatParam,
+    #[id = "puh"]
+    pub pickup_height: FloatParam,
+    #[id = "magnet"]
+    pub magnet: FloatParam,
     #[id = "induct"]
     pub inductance: FloatParam,
     #[id = "cable"]
@@ -236,6 +240,8 @@ impl Default for VariableGuitarParams {
             coil_spacing: lin_param("Coil Spacing", 0.0, 0.0, 50.0, " mm", 1),
             aperture: log_param("Aperture", 8.0, 0.5, 40.0, " mm", 1),
             polar: lin_param("Polar Sensitivity", 0.25, 0.0, 1.0, "", 2),
+            pickup_height: log_param("Pickup Height", 2.5, 0.3, 15.0, " mm", 2),
+            magnet: lin_param("Magnet Strength", 1.0, 0.0, 4.0, "", 2),
             inductance: log_param("Inductance", 3.0, 0.05, 20.0, " H", 2),
             cable: log_param("Cable Capacitance", 500.0, 50.0, 22_000.0, " pF", 0),
 
@@ -340,6 +346,8 @@ impl VariableGuitarParams {
             coil_spacing: self.coil_spacing.value() * 1e-3,
             aperture: self.aperture.value() * 1e-3,
             polar: self.polar.value(),
+            pickup_height: self.pickup_height.value() * 1e-3,
+            magnet: self.magnet.value(),
             inductance: self.inductance.value(),
             cable_capacitance: self.cable.value() * 1e-12,
 

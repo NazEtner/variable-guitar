@@ -383,17 +383,4 @@ impl Body {
         self.body.apply(&fb2);
         self.neck.apply(&fn2);
     }
-
-    /// 弦の出力のうち、このサンプルの Δẇ による分
-    #[inline]
-    pub fn output_correction(&self, dvb: &EndVec, dvn: &EndVec) -> f32 {
-        let mut y = 0.0;
-        for j in 0..NUM_STRINGS {
-            let c = &self.coupling[j];
-            for p in 0..POLS {
-                y += c.ob[p] * dvb[j][p] + c.on[p] * dvn[j][p];
-            }
-        }
-        y
-    }
 }

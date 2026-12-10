@@ -306,6 +306,8 @@ fn main() {
             "coil_spacing" => p.coil_spacing = v,
             "aperture" => p.aperture = v,
             "polar" => p.polar = v,
+            "pickup_height" => p.pickup_height = v,
+            "magnet" => p.magnet = v,
             "inductance" => p.inductance = v,
             "cable_capacitance" => p.cable_capacitance = v,
             "strum_spread" => p.strum_spread = v,

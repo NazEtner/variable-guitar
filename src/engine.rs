@@ -473,7 +473,7 @@ impl Engine {
             for s in 0..NUM_STRINGS {
                 self.strings[s].set_pending(dvb[s], dvn[s]);
             }
-            *y = acc + self.body.output_correction(&dvb, &dvn);
+            *y = acc;
         }
         for s in self.strings.iter_mut() {
             s.end_block();

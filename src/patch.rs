@@ -56,6 +56,10 @@ pub struct Patch {
     pub aperture: f32,
     /// 水平方向の感度（0 = 垂直だけ）
     pub polar: f32,
+    /// ポールピースの上面から弦までの高さ [m]
+    pub pickup_height: f32,
+    /// 磁石が弦を引く強さ（1 = 実物）
+    pub magnet: f32,
     /// コイルのインダクタンス [H]
     pub inductance: f32,
     /// ケーブルの容量 [F]
@@ -177,6 +181,8 @@ impl Default for Patch {
             coil_spacing: 0.0,
             aperture: 8e-3,
             polar: 0.25,
+            pickup_height: 2.5e-3,
+            magnet: 1.0,
             inductance: 3.0,
             cable_capacitance: 500e-12,
 
@@ -256,6 +262,8 @@ impl Patch {
             coil_spacing: self.coil_spacing,
             aperture: self.aperture,
             polar: self.polar,
+            pickup_height: self.pickup_height,
+            magnet: self.magnet,
             release: self.release,
             ..Self::default()
         }
