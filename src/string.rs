@@ -23,6 +23,7 @@ use std::f32::consts::TAU;
 
 use crate::excite::Pluck;
 use crate::patch::Patch;
+use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
 use crate::pickup;
 
@@ -241,11 +242,13 @@ impl GuitarString {
         self.pi[pol][k] = r * sn;
     }
 
-    /// 弾く。先に `update` で今の弦長に合わせておくこと
-    pub fn pluck(&mut self, p: &Patch, velocity: f32) {
+    /// 弾く。先に `update` で今の弦長に合わせておくこと。
+    /// アップではピックが逆に傾いて当たるので、水平方向の押し込みの向きが逆になる（§7.3）
+    pub fn pluck(&mut self, p: &Patch, velocity: f32, stroke: Stroke) {
         let l = self.length(p);
         let pluck = Pluck::new(p, velocity, l);
         let (sv, ch) = p.pick_angle.sin_cos();
+        let sv = if stroke == Stroke::Up { -sv } else { sv };
         for pol in 0..POLS {
             let share = if pol == 0 { ch } else { sv };
             for k in 0..self.n_modes {
@@ -379,7 +382,7 @@ mod tests {
         let mut s = GuitarString::new(5); // E2
         s.set_fret(5); // A2 = 110 Hz
         s.update(&p, 0.0, fs);
-        s.pluck(&p, 0.8);
+        s.pluck(&p, 0.8, Stroke::Down);
         let mut out = vec![0.0f32; fs as usize];
         for chunk in out.chunks_mut(32) {
             s.update(&p, 0.0, fs);

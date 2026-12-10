@@ -3,12 +3,15 @@
 弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
 設計は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 今できること（DESIGN §10 の 1 と 2）
+## 今できること（DESIGN §10 の 1〜3）
 
 - 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
 - 線形のピック（弾く位置・接触幅・剛性・角度）
 - 磁気ピックアップのコムフィルタ（位置・開口・コイル間隔、ブリッジ / ネックの混合）とコイルの RLC
-- 最小限の運指（手の位置を持って弦とフレットを選ぶ）と、和音のストローク（低い弦から順に遅らせる）
+- 運指（手の位置を持って弦とフレットを選ぶ、Let Ring）と、3 音以上の和音はコードフォームの辞書
+  （オープンコード、バレー、パワーコード、弦セットごとのトライアドとセブンス）から最も近いものを選ぶ。Shape Fidelity でフォームを丸ごと鳴らす
+- ストロークの振り子: ホストの拍の位置で表拍はダウン（低い弦から）、裏拍はアップ（高い弦から、少し弱く、ピックの角度が逆）。
+  エコノミーピッキング、MIDI チャンネル = 弦番号の指定
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
@@ -27,6 +30,7 @@ cargo run --release --example render -- renders/di.wav demo amp=0
 cargo run --release --example render -- renders/fx.wav demo od=1 delay=1 delay_sync=3 reverb=1   # エフェクト
 cargo run --release --example render -- renders/a2.wav note 45 0.8 6
 cargo run --release --example render -- renders/fret7.wav note 52 0.8 6 string=5   # 弦を指定
+cargo run --release --example render -- renders/full.wav demo shape_fidelity=1   # 3 音のコードもフォームを丸ごと鳴らす
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release

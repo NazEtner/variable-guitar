@@ -20,8 +20,10 @@ const FS: f32 = 48_000.0;
 /// (開始 [拍], 長さ [拍], ノート, ベロシティ)
 type Ev = (f32, f32, u8, f32);
 
+const BPM: f32 = 100.0;
+
 fn demo() -> (Vec<Ev>, f32) {
-    let bpm = 100.0;
+    let bpm = BPM;
     let mut ev: Vec<Ev> = vec![];
     // 単音のリフ（E マイナー・ペンタトニック）
     let riff = [(40, 1.0), (43, 0.5), (45, 0.5), (47, 1.0), (50, 0.5), (52, 0.5), (55, 0.5), (57, 0.5), (59, 2.0)];
@@ -58,6 +60,35 @@ fn demo() -> (Vec<Ev>, f32) {
         ev.push((t, 4.0, n, 1.0));
     }
     t += 5.0;
+    // 8 分のストローク（ダウン・ダウンアップ・アップダウンアップ）。向きは拍の位置から決まる。
+    // G・C・D・G を送るが、音の並びはオープンコードどおりでなくてよい（辞書が近いフォームを選ぶ）
+    let strum: [&[u8]; 4] = [
+        &[43, 47, 50, 55, 59, 67],
+        &[48, 52, 55, 60, 64],
+        &[50, 57, 62, 66],
+        &[43, 47, 50, 55, 59, 67],
+    ];
+    let pattern = [0.0, 1.0, 1.5, 2.5, 3.0, 3.5];
+    for c in strum {
+        for &b in &pattern {
+            let v = if b % 1.0 == 0.0 { 0.75 } else { 0.55 };
+            for &n in c {
+                ev.push((t + b, 0.45, n, v));
+            }
+        }
+        t += 4.0;
+    }
+    t += 0.5;
+    // バレーコード（F → B♭ → C → F）。3 音だけ送り、Shape Fidelity で足される弦が変わる
+    let barre: [&[u8]; 4] = [&[41, 48, 57], &[46, 53, 62], &[48, 55, 64], &[41, 48, 53, 57, 60, 65]];
+    for (i, c) in barre.iter().enumerate() {
+        let len = if i == 3 { 4.0 } else { 2.0 };
+        for &n in *c {
+            ev.push((t, len * 0.97, n, 0.8));
+        }
+        t += len;
+    }
+    t += 2.0;
     let spb = 60.0 / bpm;
     let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
     (ev, t * spb)
@@ -129,6 +160,10 @@ fn main() {
             "cable_capacitance" => p.cable_capacitance = v,
             "strum_spread" => p.strum_spread = v,
             "position_preference" => p.position_preference = v,
+            "let_ring" => p.let_ring = v,
+            "shape_fidelity" => p.shape_fidelity = v,
+            "economy_picking" => p.economy_picking = v != 0.0,
+            "channel_strings" => p.channel_strings = v != 0.0,
             "release" => p.release = v,
             "amp" => p.amp_on = v != 0.0,
             "drive" => p.drive = v,
@@ -185,13 +220,13 @@ fn main() {
     let mut left = vec![0.0f32; n];
     let mut right = vec![0.0f32; n];
     let mut e = Engine::new(FS);
-    // デモは 100 BPM（ディレイの音価に使う）
-    e.set_tempo(100.0);
     {
         // ノートオンで使うパラメータを先に渡しておく
         let (mut l, mut r) = ([0.0f32; 32], [0.0f32; 32]);
         e.render(&patch, &mut l, &mut r);
     }
+    // デモは 100 BPM で、0 拍目から再生している（ディレイの音価とストロークの向きに使う）
+    e.set_transport(BPM, Some(0.0));
     let started = std::time::Instant::now();
     let mut i = 0;
     let mut next = 0;

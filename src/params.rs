@@ -70,6 +70,14 @@ pub struct VariableGuitarParams {
     pub strum_spread: FloatParam,
     #[id = "posp"]
     pub position_preference: FloatParam,
+    #[id = "letring"]
+    pub let_ring: FloatParam,
+    #[id = "shapefid"]
+    pub shape_fidelity: FloatParam,
+    #[id = "economy"]
+    pub economy_picking: BoolParam,
+    #[id = "chstr"]
+    pub channel_strings: BoolParam,
     #[id = "release"]
     pub release: FloatParam,
     #[id = "bend"]
@@ -222,6 +230,10 @@ impl Default for VariableGuitarParams {
 
             strum_spread: lin_param("Strum Spread", 1.0, 0.0, 3.0, "×", 2),
             position_preference: lin_param("Position Preference", 0.0, 0.0, 1.0, "", 2),
+            let_ring: lin_param("Let Ring", 0.3, 0.0, 1.0, "", 2),
+            shape_fidelity: lin_param("Shape Fidelity", 0.0, 0.0, 1.0, "", 2),
+            economy_picking: BoolParam::new("Economy Picking", false),
+            channel_strings: BoolParam::new("Channel = String", false),
             release: log_param("Release", 0.12, 0.02, 2.0, " s", 2),
             bend_range: lin_param("Bend Range", 2.0, 0.0, 12.0, " st", 0),
 
@@ -317,6 +329,10 @@ impl VariableGuitarParams {
 
             strum_spread: self.strum_spread.value(),
             position_preference: self.position_preference.value(),
+            let_ring: self.let_ring.value(),
+            shape_fidelity: self.shape_fidelity.value(),
+            economy_picking: self.economy_picking.value(),
+            channel_strings: self.channel_strings.value(),
             release: self.release.value(),
             bend_range: self.bend_range.value(),
 

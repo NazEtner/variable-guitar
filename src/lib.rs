@@ -1,8 +1,8 @@
 //! Variable Guitar — 弦・ピック・ピックアップを実物の値から物理的にありえない値まで
 //! 連続的に変えられるエレキギター音源。設計は docs/DESIGN.md を参照。
 //!
-//! 今は §10 の 1（線形の弦・線形のピック・ピックアップのコムフィルタと RLC）と、
-//! 鳴らすのに要る最小限の運指とストローク。
+//! 今は §10 の 1〜3（線形の弦・ピック・ピックアップ、駒とネックを通した結合、
+//! 運指・コードフォームの辞書・ストロークの振り子）と、内蔵アンプ・エフェクト。
 
 // DSP のループは同じ添字で複数の配列（SoA）を読み書きするので、添字のループのほうが読みやすい
 #![allow(clippy::needless_range_loop)]
@@ -54,9 +54,9 @@ impl VariableGuitar {
 
     fn handle_event(&mut self, event: NoteEvent<()>) {
         match event {
-            NoteEvent::NoteOn { note, velocity, .. } => {
+            NoteEvent::NoteOn { note, velocity, channel, .. } => {
                 if velocity > 0.0 {
-                    self.engine.note_on(note, velocity);
+                    self.engine.note_on_channel(note, velocity, channel);
                 } else {
                     self.engine.note_off(note);
                 }
@@ -124,9 +124,11 @@ impl Plugin for VariableGuitar {
             context.set_latency_samples(latency);
         }
 
-        if let Some(bpm) = context.transport().tempo {
-            self.engine.set_tempo(bpm as f32);
-        }
+        // ストロークの振り子（§7.3）は拍の位置で向きを決める。止まっているあいだは拍の位置を渡さない
+        let transport = context.transport();
+        let beat = if transport.playing { transport.pos_beats() } else { None };
+        let bpm = transport.tempo.unwrap_or(120.0) as f32;
+        self.engine.set_transport(bpm, beat);
 
         let num_samples = buffer.samples();
         let output = buffer.as_slice();

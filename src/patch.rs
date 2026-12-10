@@ -64,6 +64,14 @@ pub struct Patch {
     pub strum_spread: f32,
     /// 0 = ローポジション、1 = ハイポジション
     pub position_preference: f32,
+    /// 前の音を鳴らしたままにするため、別の弦を選ぶ傾向（0 … 1）
+    pub let_ring: f32,
+    /// 0 = MIDI にある音だけ、1 = コードフォームを丸ごと鳴らす
+    pub shape_fidelity: f32,
+    /// 単音で弦を移るとき、移る向きに弾く（エコノミーピッキング）
+    pub economy_picking: bool,
+    /// MIDI チャンネル 1〜6 を 1〜6 弦に割り当てる
+    pub channel_strings: bool,
     /// ノートオフ後に弦が止まるまでの T60 [s]
     pub release: f32,
     /// ピッチベンドの幅 [半音]
@@ -163,6 +171,10 @@ impl Default for Patch {
 
             strum_spread: 1.0,
             position_preference: 0.0,
+            let_ring: 0.3,
+            shape_fidelity: 0.0,
+            economy_picking: false,
+            channel_strings: false,
             release: 0.12,
             bend_range: 2.0,
 

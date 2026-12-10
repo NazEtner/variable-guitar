@@ -1,10 +1,15 @@
 //! 6 本の弦、運指、ストローク、ピックアップの回路をまとめて鳴らす。
+//!
+//! ノートオンはすぐには弦に割り当てず、次のブロックの頭でまとめて決める。
+//! 同じタイムスタンプのノートはそこで一度に見えるので、3 音以上ならコードフォームの辞書を引ける（§7.2）。
 
 use crate::amp::Amp;
 use crate::body::Body;
 use crate::fx::{chorus::Chorus, comp::Compressor, delay, delay::Delay, overdrive::Overdrive, reverb};
 use crate::patch::Patch;
-use crate::perform::Fingering;
+use crate::perform::chords::{self, ChordBook, Voice, MAX_NOTES};
+use crate::perform::stroke::{self, Pendulum, Stroke};
+use crate::perform::{Fingering, BLOCKED, MAX_FRET};
 use crate::physics::NUM_STRINGS;
 use crate::pickup::Rlc;
 use crate::string::GuitarString;
@@ -12,32 +17,81 @@ use crate::util::filters::DcBlocker;
 
 /// 係数を計算し直す単位 [サンプル]（DESIGN §1: 32 サンプルごと）
 pub const BLOCK: usize = 32;
-/// これ以内に来たノートオンは同じ和音としてストロークにする [s]
+/// ストロークが始まってからこれ以内に来たノートは、同じストロークに加える [s]
 const CHORD_WINDOW: f32 = 0.004;
-/// ストロークで隣の弦までの遅れ（Strum Spread = 1、ベロシティ 0.5 のとき）[s]
-const STRUM_STEP: f32 = 0.012;
 /// 出力の基準の大きさ（強く弾いて −10 dBFS 前後になるように）
 const OUTPUT_SCALE: f32 = 500.0;
+/// コードフォームの辞書を引く音の数（§7.2）
+const CHORD_MIN_NOTES: usize = 3;
+/// Let Ring = 1 のとき、押さえている弦を奪うコスト [フレット相当]
+const LET_RING_HELD: f32 = 10.0;
+/// Let Ring = 1 のとき、離したがまだ鳴っている弦を避けるコストと、その減り方 [s]
+const LET_RING_SOUNDING: f32 = 1.5;
+const LET_RING_DECAY: f32 = 1.0;
+/// アップでこの数以上の弦を弾くとき、低い弦をひとつ空振りする（同じ音名がほかの弦にあれば）
+const UP_SKIP_FROM: usize = 5;
+/// これより強いアップは振り切るので空振りしない
+const UP_SKIP_MAX_VELOCITY: f32 = 0.85;
 
 #[derive(Clone, Copy)]
 struct Pending {
     velocity: f32,
     fret: u8,
+    stroke: Stroke,
     /// 弾く時刻 [サンプル]
     at: u64,
+}
+
+/// 弦を押さえている MIDI ノート
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Held {
+    /// 鳴らしている音（オクターブを動かしたときは MIDI ノートと違う）
+    note: u8,
+    /// この弦を止める MIDI ノート
+    owner: u8,
+}
+
+/// まだ弦に割り当てていないノートオン
+#[derive(Clone, Copy)]
+struct Incoming {
+    note: u8,
+    velocity: f32,
+    /// 弦の指定（0 = 1 弦）
+    string: Option<usize>,
+    /// MIDI チャンネル（0 = ch 1）。String Select が Channel のとき弦の指定になる
+    channel: Option<u8>,
+}
+
+/// 今のストローク
+#[derive(Clone, Copy)]
+struct StrokeState {
+    start: u64,
+    dir: Stroke,
+    /// 隣の弦までの遅れ [サンプル]
+    step: f32,
+    /// このストロークで弾く弦
+    strings: [bool; NUM_STRINGS],
 }
 
 pub struct Engine {
     fs: f32,
     strings: [GuitarString; NUM_STRINGS],
     /// 弦ごとに今押さえているノート（離したら None）
-    held: [Option<u8>; NUM_STRINGS],
+    held: [Option<Held>; NUM_STRINGS],
     /// まだ弾いていない（ストロークの途中の）ノート
     pending: [Option<Pending>; NUM_STRINGS],
+    incoming: [Option<Incoming>; MAX_NOTES],
     fingering: Fingering,
-    /// 今の和音の始まりの時刻 [サンプル]
-    chord_start: u64,
+    book: ChordBook,
+    /// 直前の和音で使ったフォームの型
+    last_template: Option<u16>,
+    pendulum: Pendulum,
+    stroke: Option<StrokeState>,
+    /// 弦ごとに最後に弾いた時刻 [サンプル]
+    last_pluck: [Option<u64>; NUM_STRINGS],
     clock: u64,
+    /// ホストの拍の位置と、そのときの時刻（止まっていれば None）
+    transport: Option<(f64, u64)>,
     /// ピッチベンド（−1 … 1）
     bend: f32,
     body: Body,
@@ -49,10 +103,10 @@ pub struct Engine {
     chorus: Chorus,
     delay: Delay,
     reverb: reverb::Reverb,
-    /// ホストのテンポ [BPM]（ディレイの音価に使う）
+    /// ホストのテンポ [BPM]（ディレイの音価とストロークの速さに使う）
     tempo: f32,
     right: [f32; BLOCK],
-    /// 直前の render で受け取ったパラメータ（ノートオンのときに使う）
+    /// 直前の render で受け取ったパラメータ
     patch: Patch,
     buf: [f32; BLOCK],
 }
@@ -66,9 +120,15 @@ impl Engine {
             strings: std::array::from_fn(GuitarString::new),
             held: [None; NUM_STRINGS],
             pending: [None; NUM_STRINGS],
+            incoming: [None; MAX_NOTES],
             fingering: Fingering::default(),
-            chord_start: 0,
+            book: ChordBook::new(),
+            last_template: None,
+            pendulum: Pendulum::default(),
+            stroke: None,
+            last_pluck: [None; NUM_STRINGS],
             clock: 0,
+            transport: None,
             bend: 0.0,
             body: Body::new(),
             rlc: Rlc::default(),
@@ -87,67 +147,34 @@ impl Engine {
     }
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
-        self.note_on_string(note, velocity, None);
+        self.queue(Incoming { note, velocity, string: None, channel: None });
     }
 
     /// 弦を指定して弾く（0 = 1 弦。None なら運指で決める）。その弦で出せない音なら鳴らさない
     pub fn note_on_string(&mut self, note: u8, velocity: f32, string: Option<usize>) {
-        // 同じノートがすでに押さえられていれば、その弦で弾き直す
-        let existing = (0..NUM_STRINGS).find(|&s| self.held[s] == Some(note));
-        let (s, fret) = match (string, existing) {
-            (Some(s), _) if s < NUM_STRINGS => {
-                match note.checked_sub(self.strings[s].open_note()) {
-                    Some(f) if f <= crate::perform::MAX_FRET => (s, f),
-                    _ => return,
-                }
-            }
-            (_, Some(s)) => (s, note - self.strings[s].open_note()),
-            _ => {
-                let busy = std::array::from_fn(|s| self.held[s].is_some());
-                match self.fingering.choose(note, &busy, self.patch.position_preference) {
-                    Some(c) => c,
-                    None => return,
-                }
-            }
-        };
-        self.held[s] = Some(note);
-
-        // 和音なら低い弦から順に遅らせて弾く（ストローク）
-        let window = (CHORD_WINDOW * self.fs) as u64;
-        if self.clock > self.chord_start + window {
-            self.chord_start = self.clock;
-        }
-        self.pending[s] = Some(Pending { velocity, fret, at: self.clock });
-        self.schedule_strum();
+        self.queue(Incoming { note, velocity, string, channel: None });
     }
 
-    /// 今の和音のうちまだ弾いていない弦に、低い弦から順に弾く時刻を割り振る
-    fn schedule_strum(&mut self) {
-        let mut rank = 0u64;
-        let mut vel_sum = 0.0;
-        let mut count = 0;
-        for p in self.pending.iter().flatten() {
-            vel_sum += p.velocity;
-            count += 1;
-        }
-        if count == 0 {
-            return;
-        }
-        // 強く弾くほど速く振り抜く
-        let vel = vel_sum / count as f32;
-        let step = STRUM_STEP * self.patch.strum_spread * (1.5 - vel) * self.fs;
-        let start = self.chord_start;
-        for s in (0..NUM_STRINGS).rev() {
-            if let Some(p) = &mut self.pending[s] {
-                p.at = start + (rank as f32 * step) as u64;
-                rank += 1;
-            }
+    /// MIDI チャンネル付きのノートオン（0 = ch 1）。String Select が Channel なら ch 1〜6 が 1〜6 弦
+    pub fn note_on_channel(&mut self, note: u8, velocity: f32, channel: u8) {
+        self.queue(Incoming { note, velocity, string: None, channel: Some(channel) });
+    }
+
+    fn queue(&mut self, ev: Incoming) {
+        if let Some(slot) = self.incoming.iter_mut().find(|i| i.is_none()) {
+            *slot = Some(ev);
         }
     }
 
     pub fn note_off(&mut self, note: u8) {
+        // まだ弦に割り当てていなければ、なかったことにする
+        for slot in self.incoming.iter_mut() {
+            if slot.is_some_and(|i| i.note == note) {
+                *slot = None;
+            }
+        }
         for s in 0..NUM_STRINGS {
-            if self.held[s] == Some(note) {
+            if self.held[s].is_some_and(|h| h.owner == note) {
                 self.held[s] = None;
                 if self.pending[s].take().is_none() {
                     self.strings[s].release();
@@ -162,12 +189,24 @@ impl Engine {
         }
     }
 
+    /// ホストのテンポと、今の（次に render するブロックの頭の）拍の位置。止まっていれば `beat` は None
+    pub fn set_transport(&mut self, bpm: f32, beat: Option<f64>) {
+        self.set_tempo(bpm);
+        self.transport = beat.filter(|b| b.is_finite()).map(|b| (b, self.clock));
+    }
+
+    /// 時刻 `clock` の拍の位置
+    fn beat_at(&self, clock: u64) -> Option<f64> {
+        self.transport.map(|(b, c)| b + (clock.saturating_sub(c)) as f64 / self.fs as f64 * self.tempo as f64 / 60.0)
+    }
+
     /// −1 … 1（ベンドの幅は Patch::bend_range）
     pub fn set_pitch_bend(&mut self, value: f32) {
         self.bend = value.clamp(-1.0, 1.0);
     }
 
     pub fn all_notes_off(&mut self) {
+        self.incoming = [None; MAX_NOTES];
         for s in 0..NUM_STRINGS {
             self.held[s] = None;
             self.pending[s] = None;
@@ -181,7 +220,12 @@ impl Engine {
         }
         self.held = [None; NUM_STRINGS];
         self.pending = [None; NUM_STRINGS];
+        self.incoming = [None; MAX_NOTES];
         self.fingering.reset();
+        self.pendulum.reset();
+        self.last_template = None;
+        self.stroke = None;
+        self.last_pluck = [None; NUM_STRINGS];
         self.rlc.reset();
         self.dc.reset();
         self.amp.reset();
@@ -198,9 +242,153 @@ impl Engine {
         self.strings.iter().filter(|s| s.is_sounding()).count()
     }
 
-    /// 今どの弦のどのフレットを押さえているか（弦 0 = 1 弦）
+    /// 今どの弦で何の音を押さえているか（弦 0 = 1 弦）
     pub fn held_notes(&self) -> [Option<u8>; NUM_STRINGS] {
-        self.held
+        self.held.map(|h| h.map(|h| h.note))
+    }
+
+    /// 今どの弦のどのフレットを押さえているか（弦 0 = 1 弦）
+    pub fn held_frets(&self) -> [Option<u8>; NUM_STRINGS] {
+        std::array::from_fn(|s| self.held[s].map(|h| h.note - self.strings[s].open_note()))
+    }
+
+    /// 溜まったノートオンを弦に割り当て、ストロークの時刻を決める
+    fn resolve(&mut self) {
+        // 昇順に並べ、同じノートはひとつにまとめる
+        let mut notes = [(0u8, 0f32); MAX_NOTES];
+        let mut forced = [None; NUM_STRINGS];
+        let mut n = 0;
+        for slot in self.incoming.iter_mut() {
+            let Some(ev) = slot.take() else { continue };
+            let string = ev.string.or_else(|| {
+                ev.channel.filter(|&c| self.patch.channel_strings && (c as usize) < NUM_STRINGS).map(|c| c as usize)
+            });
+            if let Some(s) = string {
+                match ev.note.checked_sub(self.strings[s.min(NUM_STRINGS - 1)].open_note()) {
+                    Some(fret) if s < NUM_STRINGS && fret <= MAX_FRET => {
+                        forced[s] = Some(Voice { fret, owner: ev.note, velocity: ev.velocity });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(dup) = notes[..n].iter_mut().find(|(m, _)| *m == ev.note) {
+                dup.1 = dup.1.max(ev.velocity);
+            } else {
+                notes[n] = (ev.note, ev.velocity);
+                n += 1;
+            }
+        }
+        let notes = &mut notes[..n];
+        notes.sort_by_key(|&(m, _)| m);
+        let any_forced = forced.iter().any(|f| f.is_some());
+        if n == 0 && !any_forced {
+            return;
+        }
+
+        let now = self.clock;
+        let window = (CHORD_WINDOW * self.fs) as u64;
+        let joining = self.stroke.filter(|st| now <= st.start + window);
+
+        // 運指
+        let mut voices = forced;
+        let mut used_form = false;
+        if joining.is_none() && !any_forced && n >= CHORD_MIN_NOTES {
+            let keys: [u8; MAX_NOTES] = std::array::from_fn(|i| if i < n { notes[i].0 } else { 0 });
+            let hand = self.fingering.hand();
+            if let Some(form) = self.book.best(&keys[..n], hand, self.last_template, self.patch.position_preference) {
+                voices = chords::voice(form, notes, self.patch.shape_fidelity);
+                self.fingering.set_hand(form.hand);
+                self.last_template = Some(form.template);
+                used_form = true;
+            }
+        }
+        if !used_form {
+            for &(note, velocity) in notes.iter() {
+                // 同じノートをまだ押さえていれば、その弦で弾き直す
+                let existing = (0..NUM_STRINGS)
+                    .find(|&s| voices[s].is_none() && self.held[s] == Some(Held { note, owner: note }));
+                let choice = match existing {
+                    Some(s) => Some((s, note - self.strings[s].open_note())),
+                    None => {
+                        let penalty = self.string_penalties(&voices, joining.is_some());
+                        self.fingering.choose(note, &penalty, self.patch.position_preference)
+                    }
+                };
+                if let Some((s, fret)) = choice {
+                    voices[s] = Some(Voice { fret, owner: note, velocity });
+                }
+            }
+        }
+
+        let count = voices.iter().flatten().count();
+        if count == 0 {
+            return;
+        }
+        let mut st = match joining {
+            Some(st) => st,
+            None => {
+                let single = if count == 1 { (0..NUM_STRINGS).find(|&s| voices[s].is_some()) } else { None };
+                let dir = self.pendulum.next(self.beat_at(now), now, self.fs, self.patch.economy_picking, single);
+                let mean = voices.iter().flatten().map(|v| v.velocity).sum::<f32>() / count as f32;
+                let step = stroke::strum_step(self.patch.strum_spread, mean, self.tempo, dir) * self.fs;
+                if dir == Stroke::Up && count >= UP_SKIP_FROM && mean < UP_SKIP_MAX_VELOCITY {
+                    Self::skip_lowest(&mut voices);
+                }
+                StrokeState { start: now, dir, step, strings: [false; NUM_STRINGS] }
+            }
+        };
+        for s in 0..NUM_STRINGS {
+            let Some(v) = voices[s] else { continue };
+            st.strings[s] = true;
+            let velocity = if st.dir == Stroke::Up { v.velocity * stroke::UP_VELOCITY } else { v.velocity };
+            self.held[s] = Some(Held { note: self.strings[s].open_note() + v.fret, owner: v.owner });
+            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now });
+        }
+        // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる
+        let mut rank = 0.0;
+        for i in 0..NUM_STRINGS {
+            let s = if st.dir == Stroke::Down { NUM_STRINGS - 1 - i } else { i };
+            if !st.strings[s] {
+                continue;
+            }
+            if let Some(p) = &mut self.pending[s] {
+                if voices[s].is_some() || joining.is_some() {
+                    p.at = st.start + (rank * st.step) as u64;
+                }
+            }
+            rank += 1.0;
+        }
+        self.stroke = Some(st);
+    }
+
+    /// 1 音ずつの探索で、弦ごとに足すコスト（§7.1 の Let Ring）
+    fn string_penalties(&self, voices: &[Option<Voice>; NUM_STRINGS], joining: bool) -> [f32; NUM_STRINGS] {
+        let let_ring = self.patch.let_ring;
+        std::array::from_fn(|s| {
+            if voices[s].is_some() || (joining && self.pending[s].is_some()) {
+                BLOCKED
+            } else if self.held[s].is_some() {
+                // Let Ring = 0 なら、楽なら押さえている弦を奪って前の音を切る
+                0.5 + LET_RING_HELD * let_ring
+            } else if self.strings[s].is_sounding() {
+                let age = self.last_pluck[s].map_or(f32::INFINITY, |t| self.clock.saturating_sub(t) as f32 / self.fs);
+                let_ring * LET_RING_SOUNDING * (-age / LET_RING_DECAY).exp()
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// アップで低い弦をひとつ空振りする。その弦の音名がほかの弦にもあるときだけ（MIDI の音を消さない）
+    fn skip_lowest(voices: &mut [Option<Voice>; NUM_STRINGS]) {
+        let Some(low) = (0..NUM_STRINGS).rev().find(|&s| voices[s].is_some()) else { return };
+        let open = crate::physics::OPEN_NOTES;
+        let pc = (open[low] + voices[low].unwrap().fret) % 12;
+        let doubled = (0..low).any(|s| voices[s].is_some_and(|v| (open[s] + v.fret) % 12 == pc));
+        if doubled {
+            voices[low] = None;
+        }
     }
 
     /// 弦と駒・ネックを 1 サンプルずつ結合して進め、`buf[..len]` に弦の出力を書く
@@ -239,14 +427,16 @@ impl Engine {
         while start < left.len() {
             let len = BLOCK.min(left.len() - start);
 
+            self.resolve();
             for s in 0..NUM_STRINGS {
                 let string = &mut self.strings[s];
                 match self.pending[s] {
                     Some(p) if p.at <= self.clock => {
                         self.pending[s] = None;
+                        self.last_pluck[s] = Some(self.clock);
                         string.set_fret(p.fret);
                         string.update(patch, bend, self.fs);
-                        string.pluck(patch, p.velocity);
+                        string.pluck(patch, p.velocity, p.stroke);
                     }
                     _ => string.update(patch, bend, self.fs),
                 }
@@ -328,6 +518,96 @@ mod tests {
         }
         // 駒が動きやすいほど弦のエネルギーが早く抜ける
         assert!(tail[1] < tail[0] * 0.5, "{tail:?}");
+    }
+
+    /// ノートを渡して 1 ブロック進め、弦ごとの（フレット, 弾く順の遅れ [サンプル]）を返す
+    fn strike(e: &mut Engine, p: &Patch, notes: &[u8], velocity: f32) -> [Option<(u8, u64)>; NUM_STRINGS] {
+        for &n in notes {
+            e.note_on(n, velocity);
+        }
+        let now = e.clock;
+        let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+        e.patch = *p;
+        e.resolve();
+        let out = std::array::from_fn(|s| e.pending[s].map(|q| (q.fret, q.at - now)));
+        e.render(p, &mut l, &mut r);
+        out
+    }
+
+    #[test]
+    fn barre_chord_from_dictionary() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        // F メジャー: 1 音ずつの探索では開放弦が混ざるが、辞書では E 型のセーハになる
+        let v = strike(&mut e, &p, &[41, 48, 53, 57, 60, 65], 0.8);
+        let frets: Vec<u8> = v.iter().map(|x| x.unwrap().0).collect();
+        assert_eq!(frets, vec![1, 1, 2, 3, 3, 1]);
+        assert_eq!(e.held_frets(), [Some(1), Some(1), Some(2), Some(3), Some(3), Some(1)]);
+    }
+
+    #[test]
+    fn up_stroke_starts_from_high_string() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        // 裏拍（0.5 拍）はアップ
+        e.set_transport(120.0, Some(0.5));
+        let v = strike(&mut e, &p, &[45, 52, 57, 61, 64], 0.6);
+        assert_eq!(e.stroke.unwrap().dir, Stroke::Up);
+        assert_eq!(v[0].unwrap().1, 0, "1 弦が最初");
+        assert!(v[1].unwrap().1 > 0);
+        // 表拍はダウンで、低い弦から
+        let mut e = Engine::new(48_000.0);
+        e.set_transport(120.0, Some(1.0));
+        let v = strike(&mut e, &p, &[45, 52, 57, 61, 64], 0.6);
+        assert_eq!(e.stroke.unwrap().dir, Stroke::Down);
+        assert_eq!(v[4].unwrap().1, 0, "5 弦が最初");
+        assert!(v[0].unwrap().1 > v[1].unwrap().1);
+    }
+
+    #[test]
+    fn weak_up_stroke_skips_doubled_low_string() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        e.set_transport(120.0, Some(0.5));
+        // E メジャー 6 音: 6 弦の E2 は 4 弦・1 弦にもある
+        let v = strike(&mut e, &p, &[40, 47, 52, 56, 59, 64], 0.5);
+        assert!(v[5].is_none());
+        assert_eq!(v.iter().flatten().count(), 5);
+    }
+
+    #[test]
+    fn fidelity_strings_are_released_with_their_owner() {
+        let p = Patch { amp_on: false, shape_fidelity: 1.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        // C3 E3 G3 だけ送っても、フォーム（x32010）を丸ごと鳴らす
+        let v = strike(&mut e, &p, &[48, 52, 55], 0.8);
+        assert_eq!(v.iter().flatten().count(), 5);
+        e.note_off(52);
+        e.note_off(55);
+        assert!(e.held_notes().iter().flatten().count() > 0);
+        e.note_off(48);
+        assert_eq!(e.held_notes(), [None; NUM_STRINGS]);
+    }
+
+    #[test]
+    fn channel_selects_string() {
+        let p = Patch { amp_on: false, channel_strings: true, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        e.patch = p;
+        // E4 を 2 弦（ch 2）の 5 フレットで
+        e.note_on_channel(64, 0.8, 1);
+        e.resolve();
+        assert_eq!(e.held_frets()[1], Some(5));
+    }
+
+    #[test]
+    fn let_ring_avoids_ringing_string() {
+        // A3 を押さえたまま B3 を弾く。Let Ring 1 なら A3 の弦を奪わない
+        let p = Patch { amp_on: false, let_ring: 1.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        strike(&mut e, &p, &[57], 0.8);
+        strike(&mut e, &p, &[59], 0.8);
+        assert_eq!(e.held_notes().iter().flatten().count(), 2);
     }
 
     #[test]
