@@ -19,13 +19,17 @@
 //! 力 F = −R ẏ(x) − K y(x) を φ_n(x)·F としてモードに返す。点が近くても重くても発散しないよう、
 //! 点どうしを連立させて陰的に解く（行列はモードの数が変わったときだけ作り直す）。
 //!
+//! ピック（excite.rs の `Pluck`）も同じく接触点として陰的に解く。弦の静止位置の手前から進んでくるピックの先が
+//! 弦を押し、押し込みの深さに届いたら力を余弦の形で抜いて離す（docs/DESIGN.md §4）。
+//!
 //! 端の速度の変化 Δẇ はモードの速度に足す。Δẇ は弦の力に、弦の力は Δẇ に即座に効くので、
 //! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力と出力をどれだけ動かすかの係数
 //! （`Coupling`）をブロックごとに渡し、解いた Δẇ は次のサンプルの頭でモードに足す。
 
 use std::f32::consts::TAU;
 
-use crate::excite::{Pluck, Touch, LEFT_MUTE_POINTS, PALM_POINTS};
+use crate::excite::{Pluck, Touch, LEFT_MUTE_POINTS, MAX_CONTACT_TIME, PALM_POINTS, PICK_DAMPING};
+use crate::pickup::sinc;
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
 use crate::physics::{self, StringProps, OPEN_NOTES};
@@ -38,8 +42,6 @@ const MAX_FREQ: f32 = 18_000.0;
 /// 共振から外れたところの駒の抵抗分（Bridge Mobility に対する割合）。
 /// 時間領域で持つボディのモード（body.rs）の外にある、たくさんのモードの損失をまとめたもの
 const RESIDUAL_MOBILITY: f32 = 0.3;
-/// ピックが当たると、まず今の振動がほぼ止まる（§4。接触モデルが入るまでの近似）
-const REPLUCK_DAMP: f32 = 0.15;
 /// これより小さい出力しか出さないモードは計算を省く
 const SILENCE: f32 = 1e-7;
 
@@ -52,6 +54,27 @@ pub const TOUCH_PALM: usize = 1;
 const TOUCH_SLOTS: usize = 2;
 /// 触れている点の最大数（左手と手のひら）
 const MAX_POINTS: usize = LEFT_MUTE_POINTS + PALM_POINTS;
+
+/// ピックが弦に当たっているあいだの状態
+#[derive(Clone, Copy, Debug)]
+enum PickPhase {
+    /// ピックの先が進みながら弦を押している（まだ当たっていないこともある）
+    Pushing,
+    /// 弦が縁を滑って離れていく。`t` [s] は離れ始めてからの時間、`force` は離れ始めたときの力 [N]
+    Releasing { t: f32, force: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pick {
+    pluck: Pluck,
+    /// 押す向き u の垂直・水平の成分
+    share: [f32; POLS],
+    /// ピックの先の位置（弦の静止位置から u 方向）[m]
+    tip: f32,
+    /// 動き始めてからの時間 [s]
+    elapsed: f32,
+    phase: PickPhase,
+}
 
 /// モードの係数を決める入力。これが変わったときだけ係数を計算し直す
 #[derive(Clone, Copy, PartialEq)]
@@ -122,6 +145,17 @@ pub struct GuitarString {
     /// 点どうしを連立させた (I + D G)⁻¹ と、それを作ったときのモードの数
     tinv: [[f32; MAX_POINTS]; MAX_POINTS],
     touch_n: usize,
+
+    /// 弾いているピック（離れたら None）
+    pick: Option<Pick>,
+    /// ピックが当たる位置での、接触幅で平均したモードの形
+    pphi: [f32; MAX_MODES],
+    /// ピックの点に力をかけたとき、その点の速度がどれだけ変わるか（2 dt/(μ l) Σ φ²）と、それを計算したモードの数
+    pick_g: f32,
+    pick_n: usize,
+    /// 弦の特性インピーダンス √(Tμ)
+    impedance: f32,
+    fs: f32,
 }
 
 impl GuitarString {
@@ -157,6 +191,12 @@ impl GuitarString {
             tgain: 0.0,
             tinv: [[0.0; MAX_POINTS]; MAX_POINTS],
             touch_n: usize::MAX,
+            pick: None,
+            pphi: [0.0; MAX_MODES],
+            pick_g: 0.0,
+            pick_n: usize::MAX,
+            impedance: 0.0,
+            fs: 48_000.0,
         }
     }
 
@@ -185,7 +225,7 @@ impl GuitarString {
     }
 
     pub fn is_sounding(&self) -> bool {
-        self.n_live > 0
+        self.n_live > 0 || self.pick.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -196,6 +236,7 @@ impl GuitarString {
         self.n_live = 0;
         self.released = true;
         self.touches = [None; TOUCH_SLOTS];
+        self.pick = None;
     }
 
     fn length(&self, p: &Patch) -> f32 {
@@ -275,8 +316,20 @@ impl GuitarString {
     fn update_touch(&mut self, s: &StringProps, tension: f32, l: f32, fs: f32) {
         self.n_points = 0;
         self.touch_n = usize::MAX;
+        self.pick_n = usize::MAX;
+        self.fs = fs;
         // 弦の特性インピーダンス √(Tμ)
         let z = (tension * s.mu).sqrt();
+        self.impedance = z;
+        // 力 → モードの速度（触れる点にもピックにも使う）
+        self.tgain = 2.0 / (s.mu * l * fs);
+        for pol in 0..POLS {
+            for k in 0..self.n_modes {
+                let w = self.omega[pol][k] * fs;
+                self.tv[pol][k] = -w;
+                self.ta[pol][k] = if w > 0.0 { -self.tgain / w } else { 0.0 };
+            }
+        }
         for t in self.touches.into_iter().flatten() {
             let np = t.points.max(1);
             for i in 0..np {
@@ -297,17 +350,6 @@ impl GuitarString {
                 self.tk[p] = t.stiffness / np as f32;
                 self.td[p] = t.damping / np as f32 * z + self.tk[p] / fs;
                 self.n_points += 1;
-            }
-        }
-        if self.n_points == 0 {
-            return;
-        }
-        self.tgain = 2.0 / (s.mu * l * fs);
-        for pol in 0..POLS {
-            for k in 0..self.n_modes {
-                let w = self.omega[pol][k] * fs;
-                self.tv[pol][k] = -w;
-                self.ta[pol][k] = if w > 0.0 { -self.tgain / w } else { 0.0 };
             }
         }
     }
@@ -381,21 +423,87 @@ impl GuitarString {
     }
 
     /// 弾く。先に `update` で今の弦長に合わせておくこと。
+    /// ピックの先が弦の手前から進み始め、`step` のたびに接触を解く（鳴っている振動は消さない）。
     /// アップではピックが逆に傾いて当たるので、水平方向の押し込みの向きが逆になる（§7.3）
     pub fn pluck(&mut self, p: &Patch, velocity: f32, stroke: Stroke) {
         let l = self.length(p);
         let pluck = Pluck::new(p, velocity, l);
         let (sv, ch) = p.pick_angle.sin_cos();
         let sv = if stroke == Stroke::Up { -sv } else { sv };
+        for k in 0..self.n_modes {
+            let nf = (k + 1) as f32;
+            let u = nf * std::f32::consts::PI;
+            self.pphi[k] = (u * pluck.alpha).sin() * sinc(0.5 * u * pluck.edge / l);
+        }
+        self.pick_n = usize::MAX;
+        self.pick = Some(Pick { pluck, share: [ch, sv], tip: -pluck.gap, elapsed: 0.0, phase: PickPhase::Pushing });
+        self.n_live = self.n_modes;
+    }
+
+    /// ピックの接触を解いて、モードの速度に返す（1 サンプル分）
+    #[inline]
+    fn apply_pick(&mut self, n: usize) {
+        let Some(mut pick) = self.pick else { return };
+        if self.pick_n != n {
+            self.pick_g = self.pphi[..n].iter().map(|f| f * f).sum::<f32>() * self.tgain;
+            self.pick_n = n;
+        }
+        let dt = 1.0 / self.fs;
+        let pl = pick.pluck;
+        pick.tip += pl.speed * dt;
+        pick.elapsed += dt;
+        let force = match pick.phase {
+            PickPhase::Pushing => {
+                // 弦の u 方向の変位と速度（接触幅で平均）
+                let (mut y, mut v) = (0.0, 0.0);
+                for pol in 0..POLS {
+                    let sh = pick.share[pol];
+                    if sh == 0.0 {
+                        continue;
+                    }
+                    let (mut yp, mut vp) = (0.0, 0.0);
+                    for k in 0..n {
+                        yp += self.pphi[k] * self.zr[pol][k];
+                        vp += self.pphi[k] * self.tv[pol][k] * self.zi[pol][k];
+                    }
+                    y += sh * yp;
+                    v += sh * vp;
+                }
+                // F (1 + D G) = k (P − y) + R v_p − D v、D = R + k dt（ばねも抵抗も陰的に）
+                let r = PICK_DAMPING * self.impedance;
+                let d = r + pl.stiffness * dt;
+                let mut f = 0.0;
+                if pick.tip > y {
+                    f = ((pl.stiffness * (pick.tip - y) + r * pl.speed - d * v) / (1.0 + d * self.pick_g)).max(0.0);
+                }
+                if (f > 0.0 && y >= pl.height) || pick.elapsed > MAX_CONTACT_TIME {
+                    pick.phase = PickPhase::Releasing { t: 0.0, force: f };
+                }
+                f
+            }
+            PickPhase::Releasing { t, force } => {
+                let tau = pl.release_time.max(dt);
+                if t >= tau {
+                    self.pick = None;
+                    return;
+                }
+                pick.phase = PickPhase::Releasing { t: t + dt, force };
+                force * 0.5 * (1.0 + (std::f32::consts::PI * t / tau).cos())
+            }
+        };
+        self.pick = Some(pick);
+        if force == 0.0 {
+            return;
+        }
         for pol in 0..POLS {
-            let share = if pol == 0 { ch } else { sv };
-            for k in 0..self.n_modes {
-                let a = pluck.amplitude(k + 1, self.freq[k], l);
-                self.zr[pol][k] = self.zr[pol][k] * REPLUCK_DAMP + a * share;
-                self.zi[pol][k] *= REPLUCK_DAMP;
+            let g = pick.share[pol] * force;
+            if g == 0.0 {
+                continue;
+            }
+            for k in 0..n {
+                self.zi[pol][k] += self.ta[pol][k] * self.pphi[k] * g;
             }
         }
-        self.n_live = self.n_modes;
     }
 
     /// 1 サンプル進める（前のサンプルで解いた Δẇ を足してから回す）。
@@ -412,6 +520,9 @@ impl GuitarString {
         }
         if self.n_points > 0 {
             self.apply_touch(n);
+        }
+        if self.pick.is_some() {
+            self.apply_pick(n);
         }
         for pol in 0..POLS {
             let zr = &mut self.zr[pol][..n];
@@ -491,7 +602,8 @@ impl GuitarString {
     /// ブロックの終わりに呼ぶ。消えたモードを計算から外す
     pub fn end_block(&mut self) {
         self.flush();
-        self.n_live = self.live_modes();
+        // ピックが当たっているあいだは、まだ静かでもすべてのモードを計算する
+        self.n_live = if self.pick.is_some() { self.n_modes } else { self.live_modes() };
     }
 
     /// 出力への寄与が `SILENCE` を超えている最も高いモードの番号 + 1
@@ -590,6 +702,81 @@ mod tests {
         let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5, points: 2 };
         let (amps, e) = ring(Some(t), 3, 0.2);
         assert!(e.is_finite() && amps.iter().all(|a| a.is_finite()));
+    }
+
+    /// `before` 秒鳴らした弦（なければ静かな弦）を弾き直し、その後 `secs` 秒の出力を返す
+    fn repluck(before: Option<f32>, p: &Patch, secs: f32) -> Vec<f32> {
+        let fs = 48_000.0;
+        let mut s = GuitarString::new(5);
+        s.set_fret(5);
+        s.update(p, 0.0, fs);
+        if let Some(b) = before {
+            s.pluck(p, 0.8, Stroke::Down);
+            for _ in 0..(b * fs) as usize {
+                s.step();
+            }
+            s.end_block();
+        }
+        s.update(p, 0.0, fs);
+        s.pluck(p, 0.8, Stroke::Down);
+        let mut out = vec![];
+        for _ in 0..(secs * fs / 32.0) as usize {
+            s.update(p, 0.0, fs);
+            for _ in 0..32 {
+                out.push(s.step().0);
+            }
+            s.end_block();
+        }
+        assert!(s.pick.is_none(), "the pick lets go");
+        out
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// 高域の割合（1 サンプル差分の RMS / 元の RMS）
+    fn brightness(x: &[f32]) -> f32 {
+        let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
+        rms(&d) / rms(x)
+    }
+
+    #[test]
+    fn soft_pick_is_darker() {
+        let p = Patch::default();
+        let stiff = repluck(None, &p, 0.1);
+        let soft = repluck(None, &Patch { pick_stiffness: 2e3, ..p }, 0.1);
+        assert!(brightness(&soft) < brightness(&stiff) * 0.95, "{} vs {}", brightness(&soft), brightness(&stiff));
+    }
+
+    #[test]
+    fn harder_pluck_is_louder() {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let level = |v: f32| {
+            let mut s = GuitarString::new(5);
+            s.update(&p, 0.0, fs);
+            s.pluck(&p, v, Stroke::Down);
+            let x: Vec<f32> = (0..4800).map(|_| s.step().0).collect();
+            rms(&x)
+        };
+        let (a, b, c) = (level(0.2), level(0.5), level(1.0));
+        assert!(a < b && b < c, "{a} {b} {c}");
+        // ベロシティ 0 … 1 で 36 dB の幅（0.2 … 1 ならおよそ 29 dB）
+        let db = 20.0 * (c / a).log10();
+        assert!((22.0..36.0).contains(&db), "{db} dB");
+    }
+
+    #[test]
+    fn repluck_depends_on_the_phase() {
+        // 鳴っている弦は、ピックが当たるときの振動の位相で弾き直しの結果が変わる
+        let p = Patch::default();
+        let a = repluck(Some(0.2), &p, 0.05);
+        let b = repluck(Some(0.2 + 0.5 / 110.0), &p, 0.05);
+        let fresh = repluck(None, &p, 0.05);
+        let diff = |x: &[f32], y: &[f32]| rms(&x.iter().zip(y).map(|(u, v)| u - v).collect::<Vec<_>>()) / rms(y);
+        assert!(diff(&a, &b) > 0.05, "{}", diff(&a, &b));
+        assert!(diff(&a, &fresh) > 0.05, "{}", diff(&a, &fresh));
     }
 
     #[test]

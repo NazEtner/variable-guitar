@@ -1,30 +1,39 @@
-//! ピック（docs/DESIGN.md §4）。今は線形のピック:
-//! ピックが弦を三角形に押し込み、滑って離れた瞬間の形をモードに分ける。
+//! ピック（docs/DESIGN.md §4）。ピックの先が弦を押し、弦がピックの縁を滑って離れる接触:
 //!
 //! ```text
-//! a_n = 2h / (π² n² α(1−α)) · sin(nπα)     三角形の初期変位（α = 弾く位置 / 弦長）
-//!     · sinc(nπw / 2l)                     接触幅 w で角が丸まる
-//!     · 1 / (1 + (2 f_n τ)²)               離れるのに τ かかるぶん高域が落ちる
+//! ピックの先 P = v_p (t − t₀) − gap        （押す向き u = (cos θ, ±sin θ)、弾く位置 x_p）
+//! F = k (P − y_u) + R (v_p − ẏ_u),  F ≥ 0   （y_u は接触幅で平均した弦の u 方向の変位）
+//! y_u ≥ h になったら、そのときの力を τ かけて余弦の形で 0 にする（弦が縁を滑って離れる）
 //! ```
 //!
-//! τ はピックが柔らかいほど、弱く弾くほど長い（強く弾くと音量と明るさが一緒に上がる）。
-//! 「ばね + 摩擦」の接触モデル（弾き直しで今の振動をまず止める動きも含む）は §10 の 4 で入れる。
-
-use std::f32::consts::PI;
+//! h はベロシティで決まる押し込みの深さ、τ はピックが柔らかいほど・弱く弾くほど長い。
+//! 鳴っている弦を弾き直すと、ピックが当たるまでの位相と接触中のばね・抵抗で今の振動が止まる。
+//! 接触は string.rs が `Touch` と同じく陰的に解く。
 
 use crate::patch::Patch;
-use crate::pickup::sinc;
 
 /// 既定のピック（0.7 mm ナイロン）の剛性 [N/m] と、そのときピックが離れるのにかかる時間 [s]
 const REF_STIFFNESS: f32 = 2e4;
 const REF_RELEASE_TIME: f32 = 0.12e-3;
-/// いちばん強く弾いたときの押し込み [m]
-const MAX_DISPLACEMENT: f32 = 2.0e-3;
+/// いちばん強く弾いたときの押し込み [m]。離れるときに弦が持っている速度の分だけ、
+/// 三角形を置くだけだった線形のピックより約 3 dB 大きくなるので、その分を下げてある（以前は 2 mm）
+const MAX_DISPLACEMENT: f32 = 1.4e-3;
 /// ベロシティ 0 と 1 の音量差 [dB]
 const VELOCITY_RANGE_DB: f32 = 36.0;
+/// ピックの先が当たってから深さに届くまでのおおよその時間 [s]（ベロシティ 0 … 1 で ×0.7 … ×1.3）。
+/// 速さは深さ / この時間にする。速さを深さと無関係にすると、弱い音ほど離れるときの弦の速度の分が勝って
+/// ベロシティによる音量の差が縮む
+const PUSH_TIME: f32 = 1.0e-3;
+/// ピックの先が動き始める位置（弦の静止位置の手前、深さに対する比）
+const GAP_RATIO: f32 = 0.25;
+/// 接触の抵抗（ピックと指、弦の特性インピーダンス √(Tμ) の倍数）
+pub const PICK_DAMPING: f32 = 1.0;
+/// これだけ押しても深さに届かなければ離す [s]
+pub const MAX_CONTACT_TIME: f32 = 0.05;
 
+#[derive(Clone, Copy, Debug)]
 pub struct Pluck {
-    /// 押し込み [m]
+    /// 押し込みの深さ [m]。弦がここまで押されると縁を滑って離れる
     pub height: f32,
     /// 弾く位置 / 弦長
     pub alpha: f32,
@@ -32,6 +41,12 @@ pub struct Pluck {
     pub edge: f32,
     /// ピックが離れるのにかかる時間 [s]
     pub release_time: f32,
+    /// ピックの先の速さ [m/s]
+    pub speed: f32,
+    /// ピックの先が動き始める位置（弦の静止位置の手前）[m]
+    pub gap: f32,
+    /// ピックの剛性 [N/m]
+    pub stiffness: f32,
 }
 
 impl Pluck {
@@ -42,17 +57,9 @@ impl Pluck {
         let alpha = (p.pluck_pos * p.scale / length).clamp(0.005, 0.5);
         let release_time =
             REF_RELEASE_TIME * (REF_STIFFNESS / p.pick_stiffness).sqrt() * (1.6 - 0.8 * v);
-        Self { height, alpha, edge: p.pick_edge, release_time }
-    }
-
-    /// 第 n モード（周波数 `f` [Hz]）の初期変位 [m]
-    pub fn amplitude(&self, n: usize, f: f32, length: f32) -> f32 {
-        let nf = n as f32;
-        let a = self.alpha;
-        let tri = 2.0 * self.height / (PI * PI * nf * nf * a * (1.0 - a)) * (nf * PI * a).sin();
-        let edge = sinc(0.5 * nf * PI * self.edge / length);
-        let x = 2.0 * f * self.release_time;
-        tri * edge / (1.0 + x * x)
+        let speed = height / (PUSH_TIME * (0.7 + 0.6 * v));
+        let gap = GAP_RATIO * height;
+        Self { height, alpha, edge: p.pick_edge, release_time, speed, gap, stiffness: p.pick_stiffness }
     }
 }
 

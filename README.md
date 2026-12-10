@@ -6,7 +6,7 @@
 ## 今できること（DESIGN §10 の 1〜3 と 4 の一部）
 
 - 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
-- 線形のピック（弾く位置・接触幅・剛性・角度）
+- ピックとの接触（弦を押して縁を滑って離れる。弾く位置・接触幅・剛性・角度）。鳴っている弦を弾き直すと、当たるときの振動の位相で音が変わる
 - 磁気ピックアップのコムフィルタ（位置・開口・コイル間隔、ブリッジ / ネックの混合）とコイルの RLC
 - 運指（手の位置を持って弦とフレットを選ぶ、Let Ring）と、3 音以上の和音はコードフォームの辞書
   （オープンコード、バレー、パワーコード、弦セットごとのトライアドとセブンス）から最も近いものを選ぶ。Shape Fidelity でフォームを丸ごと鳴らす
@@ -34,6 +34,8 @@ cargo run --release --example render -- renders/a2.wav note 45 0.8 6
 cargo run --release --example render -- renders/fret7.wav note 52 0.8 6 string=5   # 弦を指定
 cargo run --release --example render -- renders/full.wav demo shape_fidelity=1   # 3 音のコードもフォームを丸ごと鳴らす
 cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute=0.5   # パームミュート
+cargo run --release --example render -- renders/rock.wav rock drive=0.6 stack_type=1   # パワーコードとミュートのリフ
+cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release

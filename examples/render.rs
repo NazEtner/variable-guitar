@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run --release --example render -- <出力.wav> demo [名前=値 ...]
 //! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
+//! cargo run --release --example render -- <出力.wav> repeat [名前=値 ...]   （同じ音の連打）
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
 //! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
@@ -215,6 +216,25 @@ fn rock() -> (Vec<Ev>, f32, f32) {
 
 const ROCK_BPM: f32 = 132.0;
 
+/// 同じ音の連打（ピックが鳴っている弦を弾き直す）: A2 を 8 分で 8 回、16 分で 16 回、最後を伸ばす
+fn repeat() -> (Vec<Ev>, f32) {
+    let mut ev: Vec<Ev> = vec![];
+    let mut t = 0.0;
+    for _ in 0..8 {
+        ev.push((t, 0.48, 45, 0.8));
+        t += 0.5;
+    }
+    for _ in 0..16 {
+        ev.push((t, 0.24, 45, 0.8));
+        t += 0.25;
+    }
+    ev.push((t, 3.0, 45, 0.8));
+    t += 4.0;
+    let spb = 60.0 / BPM;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, t * spb)
+}
+
 fn main() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
@@ -224,7 +244,7 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | rock | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | repeat | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
@@ -232,6 +252,10 @@ fn main() {
     let (events, secs, rest, bpm) = match a[2].as_str() {
         "demo" => {
             let (e, s) = demo();
+            (e, s, 3, BPM)
+        }
+        "repeat" => {
+            let (e, s) = repeat();
             (e, s, 3, BPM)
         }
         "rock" => {
