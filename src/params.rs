@@ -98,6 +98,8 @@ pub struct VariableGuitarParams {
     pub palm_position: FloatParam,
     #[id = "muteamt"]
     pub mute_amount: FloatParam,
+    #[id = "ghost"]
+    pub ghost_strokes: FloatParam,
     #[id = "deadthr"]
     pub dead_note_threshold: FloatParam,
     #[id = "release"]
@@ -276,6 +278,7 @@ impl Default for VariableGuitarParams {
             palm_mute: lin_param("Palm Mute", 0.0, 0.0, 1.0, "", 2),
             palm_position: lin_param("Palm Position", 10.0, 2.0, 80.0, " mm", 1),
             mute_amount: lin_param("Mute Amount", 1.0, 0.0, 2.0, "×", 2),
+            ghost_strokes: lin_param("Ghost Strokes", 0.2, 0.0, 1.0, "", 2),
             dead_note_threshold: lin_param("Dead Note Threshold", 0.08, 0.0, 0.3, "", 2),
             release: log_param("Release", 0.12, 0.02, 2.0, " s", 2),
             legato: BoolParam::new("Auto Legato", true),
@@ -391,6 +394,7 @@ impl VariableGuitarParams {
             palm_mute: self.palm_mute.value(),
             palm_position: self.palm_position.value() * 1e-3,
             mute_amount: self.mute_amount.value(),
+            ghost_strokes: self.ghost_strokes.value(),
             dead_note_threshold: self.dead_note_threshold.value(),
             release: self.release.value(),
             legato: self.legato.value(),

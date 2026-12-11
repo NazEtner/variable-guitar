@@ -13,6 +13,10 @@
 //! 未来は見ない: 前の音を離す前に次の音が来た（重なった）ことだけで決める。DAW で音を少し重ねればレガート、
 //! 重ねなければ今までどおりピッキングになる
 //!
+//! ゴーストストローク（§7.7 の 2）: 腕の振り子は音のない拍でも振れ続けている。3 音以上の和音を弾いて離したあと、
+//! 1 拍以内の振り子の格子に次の音が来なければ、Ghost Strokes の確率で、その和音の弦を左手で触れたまま弱く弾く（チャカ）。
+//! 未来は見ないので、格子を過ぎてから決める（3 ms 遅れる）。ホストが止まっているときは出さない
+//!
 //! ビブラート（§7.5）: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす。長く伸ばした単音とダブルストップには
 //! Auto Vibrato が遅れてかかり、Mod Wheel（CC 1）なら和音も含めてすぐかかる
 
@@ -30,6 +34,7 @@ use crate::physics::NUM_STRINGS;
 use crate::pickup::{Hum, Rlc};
 use crate::string::{GuitarString, TOUCH_LEFT, TOUCH_PALM};
 use crate::util::filters::DcBlocker;
+use crate::util::rng::hash_bipolar;
 
 /// 係数を計算し直す単位 [サンプル]（DESIGN §1: 32 サンプルごと）
 pub const BLOCK: usize = 32;
@@ -53,6 +58,19 @@ const MUTED_STRING_VELOCITY: f32 = 0.7;
 /// デッドノートのベロシティ: 閾値ちょうどでこの値、0 でその 0.7 倍（Mute Amount = 1）。
 /// 打ち込みでは弱く置いてあっても、実際には普通の強さでピックが当たる
 const DEAD_NOTE_VELOCITY: f32 = 0.7;
+/// ゴーストストロークは直前の和音の平均のベロシティのこの倍で当たる（Mute Amount = 1）。
+/// 左手で触れているので、この強さでも最初の 60 ms の RMS は和音より約 18 dB 小さい
+const GHOST_VELOCITY: f32 = 0.9;
+/// これ以上の弦を弾いたストロークのあとだけ、ゴーストストロークを入れる
+const GHOST_MIN_STRINGS: usize = 3;
+/// 和音からこの拍数までの格子にだけ入れる（パターンの途中の抜けた拍）
+const GHOST_SPAN: f64 = 1.0;
+/// 格子を過ぎてからこれだけ待って、音が来なければ入れる [s]
+const GHOST_GRACE: f32 = 0.003;
+/// 格子からこれより遅れていたら（再生位置が跳んだなど）入れない [拍]
+const GHOST_LATE: f64 = 0.1;
+/// アップのゴーストストロークが当たる弦の数（高い弦から）
+const GHOST_UP_STRINGS: usize = 4;
 /// Palm Mute の CC 番号
 pub const PALM_MUTE_CC: u8 = 20;
 /// ビブラートの深さを送る CC（Mod Wheel）
@@ -112,6 +130,20 @@ struct Incoming {
     channel: Option<u8>,
 }
 
+/// 直前の和音のストローク（ゴーストストロークの元、§7.7 の 2）
+#[derive(Clone, Copy, Debug)]
+struct LastChord {
+    /// 弾いた拍の位置
+    beat: f64,
+    /// 弾いた弦の範囲（low は番号の大きい低い弦）
+    low: usize,
+    high: usize,
+    /// 平均のベロシティ
+    velocity: f32,
+    /// 次に見る格子の拍の位置
+    next_slot: f64,
+}
+
 /// 今のストローク
 #[derive(Clone, Copy)]
 struct StrokeState {
@@ -139,6 +171,7 @@ pub struct Engine {
     last_template: Option<u16>,
     pendulum: Pendulum,
     stroke: Option<StrokeState>,
+    last_chord: Option<LastChord>,
     /// 弦ごとに最後に弾いた時刻 [サンプル]
     last_pluck: [Option<u64>; NUM_STRINGS],
     clock: u64,
@@ -186,6 +219,7 @@ impl Engine {
             last_template: None,
             pendulum: Pendulum::default(),
             stroke: None,
+            last_chord: None,
             last_pluck: [None; NUM_STRINGS],
             clock: 0,
             transport: None,
@@ -307,6 +341,7 @@ impl Engine {
         self.pendulum.reset();
         self.last_template = None;
         self.stroke = None;
+        self.last_chord = None;
         self.last_pluck = [None; NUM_STRINGS];
         self.rlc.reset();
         self.hum.reset();
@@ -449,6 +484,7 @@ impl Engine {
                 let start = now + (humanize::stroke_delay(amount, &moment) * self.fs) as u64;
                 let mut st = StrokeState { start, dir, step, strings: [false; NUM_STRINGS], moment };
                 self.add_muted_strings(&voices, mean, &mut st);
+                self.remember_chord(&voices, beat, mean);
                 st
             }
         };
@@ -587,6 +623,94 @@ impl Engine {
         }
     }
 
+    /// ゴーストストロークの元にする和音を覚える。単音やホストが止まっているときは忘れる
+    fn remember_chord(&mut self, voices: &[Option<Voice>; NUM_STRINGS], beat: Option<f64>, velocity: f32) {
+        self.last_chord = None;
+        let Some(b) = beat else { return };
+        if voices.iter().flatten().count() < GHOST_MIN_STRINGS {
+            return;
+        }
+        let (Some(low), Some(high)) =
+            ((0..NUM_STRINGS).rev().find(|&s| voices[s].is_some()), (0..NUM_STRINGS).find(|&s| voices[s].is_some()))
+        else {
+            return;
+        };
+        let grid = self.pendulum.grid(b);
+        let next_slot = ((b / grid).round() + 1.0) * grid;
+        self.last_chord = Some(LastChord { beat: b, low, high, velocity, next_slot });
+    }
+
+    /// 過ぎた格子を見て、和音を離したあとの抜けた拍にゴーストストロークを入れる（§7.7 の 2）
+    fn ghost_strokes(&mut self) {
+        let Some(mut lc) = self.last_chord else { return };
+        let beat = match self.beat_at(self.clock) {
+            Some(b) if b >= lc.beat => b,
+            // 止まった・ループで戻った
+            _ => {
+                self.last_chord = None;
+                return;
+            }
+        };
+        let grace = GHOST_GRACE as f64 * self.tempo as f64 / 60.0;
+        while lc.next_slot + grace <= beat {
+            let slot = lc.next_slot;
+            if slot > lc.beat + GHOST_SPAN + 1e-9 {
+                self.last_chord = None;
+                return;
+            }
+            lc.next_slot += self.pendulum.grid(slot);
+            // 和音を押さえたままなら空振り（腕だけ振れる）。押さえる音があるときも入れない
+            let free = self.held.iter().all(Option::is_none) && self.pending.iter().all(Option::is_none);
+            let chance = 0.5 * (1.0 + hash_bipolar(0x6057, (slot * 960.0).round() as i64 as u32));
+            if free && beat - slot < GHOST_LATE && chance < self.patch.ghost_strokes {
+                self.ghost_stroke(slot, &lc);
+            }
+        }
+        self.last_chord = Some(lc);
+    }
+
+    /// 和音の弦を左手で触れたまま、弱く弾く。アップは高い弦のほうだけに当たる
+    fn ghost_stroke(&mut self, slot: f64, lc: &LastChord) {
+        let amount = self.patch.mute_amount;
+        if amount <= 0.0 {
+            return;
+        }
+        let now = self.clock;
+        let dir = self.pendulum.direction_at(slot);
+        let moment = Moment::new(Some(slot), self.tempo, now, self.fs);
+        let mut velocity = (lc.velocity * GHOST_VELOCITY * amount).min(1.0);
+        let mut low = lc.low;
+        if dir == Stroke::Up {
+            velocity *= stroke::UP_VELOCITY;
+            low = low.min(lc.high + GHOST_UP_STRINGS - 1);
+        }
+        // 腕はパターンと同じ速さで振れている（弱く当たるのは、ピックを浅く当てるから）
+        let step = stroke::strum_step(self.patch.strum_spread, lc.velocity, self.tempo, dir) * self.fs;
+        let start = now + (humanize::stroke_delay(self.patch.humanize, &moment) * self.fs) as u64;
+        let hand = self.fingering.hand();
+        let (mut rank, mut offset) = (0, 0.0);
+        for i in 0..NUM_STRINGS {
+            let s = if dir == Stroke::Down { NUM_STRINGS - 1 - i } else { i };
+            if s < lc.high || s > low {
+                continue;
+            }
+            if rank > 0 {
+                offset += step * humanize::step_factor(self.patch.humanize, &moment, rank);
+            }
+            rank += 1;
+            let feel = humanize::feel(self.patch.humanize, &moment, self.strings[s].open_note(), s, false);
+            self.pending[s] = Some(Pending {
+                velocity: (velocity * feel.force).min(1.0),
+                fret: 0,
+                stroke: dir,
+                at: start + offset as u64,
+                mute: Some(hand),
+                feel,
+                art: Articulation::Pick,
+            });
+        }
+    }
+
     /// 手のビブラートを `dt` 秒進め、弦ごとの上がり幅 [半音] を返す
     fn advance_vibrato(&mut self, patch: &Patch, dt: f32) -> [f32; NUM_STRINGS] {
         let strings = std::array::from_fn(|s| {
@@ -648,6 +772,7 @@ impl Engine {
             let len = BLOCK.min(left.len() - start);
 
             self.resolve();
+            self.ghost_strokes();
             let dt = len as f32 / self.fs;
             let vib = self.advance_vibrato(patch, dt);
             for s in 0..NUM_STRINGS {
@@ -1118,6 +1243,53 @@ mod tests {
         };
         assert!(diff(0, 14_000) < 1e-9, "{}", diff(0, 14_000));
         assert!(diff(72_000, 96_000) > 0.1, "{}", diff(72_000, 96_000));
+    }
+
+    /// 120 BPM で再生しながら G の和音を拍 0 で弾き、`release` 拍で離して `until` 拍まで進める。
+    /// 和音の弦を最後に弾いた拍の位置を返す
+    fn ghost_run(p: &Patch, transport: bool, release: f64, until: f64) -> Vec<f64> {
+        let mut e = Engine::new(48_000.0);
+        e.set_transport(120.0, transport.then_some(0.0));
+        let spb = 0.5 * 48_000.0;
+        let chord = [43, 47, 50, 55, 59, 67];
+        let frets = strike(&mut e, p, &chord, 0.8);
+        energy(&mut e, p, (release * 0.5) as f32);
+        for n in chord {
+            e.note_off(n);
+        }
+        let n = ((until - release) * spb) as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        e.render(p, &mut l, &mut r);
+        (0..NUM_STRINGS)
+            .filter(|&s| frets[s].is_some())
+            .map(|s| e.last_pluck[s].map_or(-1.0, |c| c as f64 / spb))
+            .collect()
+    }
+
+    #[test]
+    fn released_chord_gets_ghost_strokes_in_the_gaps() {
+        let p = Patch { ghost_strokes: 1.0, humanize: 0.0, ..Patch::default() };
+        // 離したあとの 8 分の裏（0.5 拍、アップ）で高い弦に当たる
+        let last = ghost_run(&p, true, 0.3, 0.7);
+        assert!(last.iter().any(|&b| (0.5..0.6).contains(&b)), "{last:?}");
+        // 1 拍目（ダウン）では全部の弦に当たる
+        let last = ghost_run(&p, true, 0.3, 1.2);
+        assert!(last.iter().all(|&b| (1.0..1.1).contains(&b)), "{last:?}");
+        // 1 拍より先には入れない
+        let late = ghost_run(&p, true, 0.3, 2.5);
+        assert_eq!(late, last);
+    }
+
+    #[test]
+    fn no_ghost_strokes_when_held_stopped_or_off() {
+        let p = Patch { ghost_strokes: 1.0, humanize: 0.0, ..Patch::default() };
+        let quiet = |last: Vec<f64>| last.iter().all(|&b| b < 0.1);
+        // 押さえたまま（腕は空振り）
+        let h = ghost_run(&p, true, 1.2, 1.2); assert!(quiet(h.clone()), "{h:?}");
+        // ホストが止まっている
+        assert!(quiet(ghost_run(&p, false, 0.3, 1.2)));
+        // Ghost Strokes 0
+        assert!(quiet(ghost_run(&Patch { ghost_strokes: 0.0, ..p }, true, 0.3, 1.2)));
     }
 
     #[test]

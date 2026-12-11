@@ -5,6 +5,7 @@
 //! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
 //! cargo run --release --example render -- <出力.wav> repeat [名前=値 ...]   （同じ音の連打）
 //! cargo run --release --example render -- <出力.wav> legato [名前=値 ...]   （ハンマリング・プリング・スライド。重ねないで弾いた同じフレーズと交互）
+//! cargo run --release --example render -- <出力.wav> strum [名前=値 ...]   （8 分のストロークのパターン。前半は短く切り、後半は伸ばす）
 //! cargo run --release --example render -- <出力.wav> vibrato [名前=値 ...]   （長い音の Auto Vibrato と、Mod Wheel でかける和音のビブラート）
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
@@ -279,6 +280,38 @@ fn legato() -> (Vec<Ev>, f32) {
     (ev, t * spb)
 }
 
+/// ゴーストストローク（§7.7 の 2）: 8 分の定番のパターン（ダウン・空き・ダウン・アップ・空き・アップ・ダウン・アップ）。
+/// 前半 4 小節は和音を短く切るので、空いた 8 分にゴーストストロークが入る（`ghost_strokes=1` で毎回）。
+/// 後半 4 小節は次の和音まで伸ばすので、腕は空振りして何も鳴らない
+fn strum() -> (Vec<Ev>, f32) {
+    let chords: [&[u8]; 4] = [
+        &[43, 47, 50, 55, 59, 67],
+        &[50, 57, 62, 66],
+        &[40, 47, 52, 55, 59, 64],
+        &[48, 52, 55, 60, 64],
+    ];
+    let pattern = [true, false, true, true, false, true, true, true];
+    let mut ev: Vec<Ev> = vec![];
+    let mut t = 0.0;
+    for staccato in [true, false] {
+        for c in chords {
+            let hits: Vec<f32> = (0..8).filter(|&i| pattern[i]).map(|i| i as f32 * 0.5).collect();
+            for (k, &h) in hits.iter().enumerate() {
+                let next = hits.get(k + 1).copied().unwrap_or(4.0);
+                let len = if staccato { 0.3 } else { next - h - 0.02 };
+                let v = if h.fract() == 0.0 { 0.8 } else { 0.65 };
+                for &n in c {
+                    ev.push((t + h, len, n, v));
+                }
+            }
+            t += 4.0;
+        }
+    }
+    let spb = 60.0 / BPM;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, (t + 1.0) * spb)
+}
+
 /// ビブラート（§7.5）: 長い単音には Auto Vibrato が遅れてかかる。開放弦の長い音は揺れない。
 /// 和音は Auto ではかからないので、Mod Wheel を上げてかける。最後は Mod Wheel いっぱいの単音
 fn vibrato() -> (Vec<Ev>, f32) {
@@ -322,7 +355,7 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | rock | repeat | legato | vibrato | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | repeat | legato | strum | vibrato | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
@@ -334,6 +367,10 @@ fn main() {
         }
         "legato" => {
             let (e, s) = legato();
+            (e, s, 3, BPM)
+        }
+        "strum" => {
+            let (e, s) = strum();
             (e, s, 3, BPM)
         }
         "vibrato" => {
@@ -410,6 +447,7 @@ fn main() {
             "palm_position" => p.palm_position = v,
             "mute_amount" => p.mute_amount = v,
             "dead_note_threshold" => p.dead_note_threshold = v,
+            "ghost_strokes" => p.ghost_strokes = v,
             "release" => p.release = v,
             "legato" => p.legato = v != 0.0,
             "slide_time" => p.slide_time = v,

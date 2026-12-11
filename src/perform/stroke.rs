@@ -68,12 +68,7 @@ impl Pendulum {
                         self.sixteenth_until = b + SIXTEENTH_HOLD;
                     }
                 }
-                let grid = if b < self.sixteenth_until { 0.25 } else { 0.5 };
-                if ((b / grid).round() as i64).rem_euclid(2) == 0 {
-                    Stroke::Down
-                } else {
-                    Stroke::Up
-                }
+                self.direction_at(b)
             }
             None => match self.last_clock {
                 Some(c) if (clock.saturating_sub(c) as f32) < ALTERNATE_GAP * fs => self.last.flip(),
@@ -92,6 +87,25 @@ impl Pendulum {
         self.last = dir;
         self.last_string = single;
         dir
+    }
+
+    /// 拍の位置 `b` での振り子の細かさ [拍]（8 分なら 0.5、16 分なら 0.25）
+    pub fn grid(&self, b: f64) -> f64 {
+        if b < self.sixteenth_until {
+            0.25
+        } else {
+            0.5
+        }
+    }
+
+    /// 拍の位置 `b` を格子に丸めたとき、腕が下がるところならダウン
+    pub fn direction_at(&self, b: f64) -> Stroke {
+        let grid = self.grid(b);
+        if ((b / grid).round() as i64).rem_euclid(2) == 0 {
+            Stroke::Down
+        } else {
+            Stroke::Up
+        }
     }
 
     pub fn reset(&mut self) {

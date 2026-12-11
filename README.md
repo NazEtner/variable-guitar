@@ -15,6 +15,8 @@
   エコノミーピッキング、MIDI チャンネル = 弦番号の指定
 - ミュートの指（弦に触れた点の抵抗とばねを陰的に解く）: ストロークの途中の使わない弦はミュート弦、
   弱いノート（Dead Note Threshold 以下）はデッドノート。Palm Mute（ノブか CC 20）で手のひらを駒の近くに乗せる
+- ゴーストストローク: ホストが再生しているとき、3 音以上の和音を離したあと 1 拍以内の振り子の格子に次の音が来なければ、
+  Ghost Strokes の確率でその和音の弦を左手で触れたまま弾く（チャカ。アップは高い 4 弦だけ）。押さえたままなら空振り
 - レガート（Auto Legato）: 単音に重ねて次の単音が来たら、同じ弦で ±4 半音以内はハンマリング / プリング、
   ±12 半音以内（押弦どうし）はスライド（フレットごとに段になって動く。Slide Time）。重ねなければ今までどおりピッキング
 - ビブラート: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす（手は 1 つなので押さえた弦すべてで同じ位相）。
@@ -43,6 +45,7 @@ cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute
 cargo run --release --example render -- renders/rock.wav rock drive=0.6 stack_type=1   # パワーコードとミュートのリフ
 cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
 cargo run --release --example render -- renders/legato.wav legato   # ハンマリング・プリング・スライド（ピッキングと交互）
+cargo run --release --example render -- renders/strum.wav strum ghost_strokes=1   # 8 分のパターン（前半は短く切ってゴーストストローク、後半は伸ばす）
 cargo run --release --example render -- renders/vibrato.wav vibrato   # 長い音の Auto Vibrato、開放弦、Mod Wheel で揺らす和音
 
 # プラグイン（target/bundled に CLAP / VST3）

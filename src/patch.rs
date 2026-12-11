@@ -92,6 +92,8 @@ pub struct Patch {
     pub palm_position: f32,
     /// 自動で出すミュート音（ミュート弦・デッドノート）の量（1 = 実物程度）
     pub mute_amount: f32,
+    /// 和音を離したあとの抜けた拍に、ミュートした弱いストロークを入れる確率（0 … 1、§7.7 の 2）
+    pub ghost_strokes: f32,
     /// これ以下のベロシティはデッドノートにする（0 で無効）
     pub dead_note_threshold: f32,
     /// ノートオフ後に弦が止まるまでの T60 [s]
@@ -217,6 +219,7 @@ impl Default for Patch {
             palm_mute: 0.0,
             palm_position: 0.010,
             mute_amount: 1.0,
+            ghost_strokes: 0.2,
             dead_note_threshold: 0.08,
             release: 0.12,
             legato: true,
