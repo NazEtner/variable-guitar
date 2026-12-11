@@ -5,6 +5,7 @@
 //! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
 //! cargo run --release --example render -- <出力.wav> repeat [名前=値 ...]   （同じ音の連打）
 //! cargo run --release --example render -- <出力.wav> legato [名前=値 ...]   （ハンマリング・プリング・スライド。重ねないで弾いた同じフレーズと交互）
+//! cargo run --release --example render -- <出力.wav> vibrato [名前=値 ...]   （長い音の Auto Vibrato と、Mod Wheel でかける和音のビブラート）
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
 //! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
@@ -20,9 +21,10 @@ use variable_guitar::patch::Patch;
 
 const FS: f32 = 48_000.0;
 
-/// (開始 [拍], 長さ [拍], ノート, ベロシティ)。ノートが `PALM` なら、ベロシティの値を Palm Mute の CC として送る
+/// (開始 [拍], 長さ [拍], ノート, ベロシティ)。ノートが `PALM` / `WHEEL` なら、ベロシティの値を Palm Mute / Mod Wheel の CC として送る
 type Ev = (f32, f32, u8, f32);
 const PALM: u8 = u8::MAX;
+const WHEEL: u8 = u8::MAX - 1;
 
 const BPM: f32 = 100.0;
 
@@ -277,6 +279,40 @@ fn legato() -> (Vec<Ev>, f32) {
     (ev, t * spb)
 }
 
+/// ビブラート（§7.5）: 長い単音には Auto Vibrato が遅れてかかる。開放弦の長い音は揺れない。
+/// 和音は Auto ではかからないので、Mod Wheel を上げてかける。最後は Mod Wheel いっぱいの単音
+fn vibrato() -> (Vec<Ev>, f32) {
+    let mut ev: Vec<Ev> = vec![];
+    // 短い音から長い音へ（B4 と E4 を 4 拍伸ばす）
+    let phrase = [(64, 0.5), (67, 0.5), (69, 1.0), (71, 4.0), (69, 0.5), (67, 0.5), (64, 4.0)];
+    let mut t = 0.0;
+    for (n, len) in phrase {
+        ev.push((t, len * 0.95, n, 0.75));
+        t += len;
+    }
+    t += 0.5;
+    // 開放弦の E2（揺れない）
+    ev.push((t, 3.0, 40, 0.75));
+    t += 3.5;
+    // G のバレー（3 フレット）を伸ばし、途中から Mod Wheel を上げていく
+    for n in [43, 50, 55, 59, 62, 67] {
+        ev.push((t, 6.0, n, 0.8));
+    }
+    for k in 0..=16 {
+        ev.push((t + 2.0 + k as f32 * 0.125, 0.0, WHEEL, k as f32 / 16.0));
+    }
+    ev.push((t + 6.0, 0.0, WHEEL, 0.0));
+    t += 6.5;
+    // Mod Wheel いっぱいの単音（弾いた直後から揺れる）
+    ev.push((t - 0.01, 0.0, WHEEL, 1.0));
+    ev.push((t, 4.0, 74, 0.8));
+    ev.push((t + 4.0, 0.0, WHEEL, 0.0));
+    t += 5.0;
+    let spb = 60.0 / BPM;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, t * spb)
+}
+
 fn main() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
@@ -286,7 +322,7 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | rock | repeat | legato | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | repeat | legato | vibrato | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
@@ -298,6 +334,10 @@ fn main() {
         }
         "legato" => {
             let (e, s) = legato();
+            (e, s, 3, BPM)
+        }
+        "vibrato" => {
+            let (e, s) = vibrato();
             (e, s, 3, BPM)
         }
         "repeat" => {
@@ -373,6 +413,9 @@ fn main() {
             "release" => p.release = v,
             "legato" => p.legato = v != 0.0,
             "slide_time" => p.slide_time = v,
+            "auto_vibrato" => p.auto_vibrato = v,
+            "vibrato_depth" => p.vibrato_depth = v,
+            "vibrato_rate" => p.vibrato_rate = v,
             "amp" => p.amp_on = v != 0.0,
             "drive" => p.drive = v,
             "preamp_stages" => p.preamp_stages = v as usize,
@@ -419,7 +462,7 @@ fn main() {
     let mut timeline: Vec<(usize, bool, u8, f32)> = vec![];
     for &(s, l, n, v) in &events {
         timeline.push(((s * FS) as usize, true, n, v));
-        if n != PALM {
+        if n != PALM && n != WHEEL {
             timeline.push((((s + l) * FS) as usize, false, n, v));
         }
     }
@@ -445,6 +488,8 @@ fn main() {
             let (_, on, note, v) = timeline[next];
             if note == PALM {
                 e.set_palm_mute(v);
+            } else if note == WHEEL {
+                e.set_mod_wheel(v);
             } else if on {
                 e.note_on_string(note, v, string);
             } else {

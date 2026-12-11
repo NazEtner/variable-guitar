@@ -17,6 +17,9 @@
   弱いノート（Dead Note Threshold 以下）はデッドノート。Palm Mute（ノブか CC 20）で手のひらを駒の近くに乗せる
 - レガート（Auto Legato）: 単音に重ねて次の単音が来たら、同じ弦で ±4 半音以内はハンマリング / プリング、
   ±12 半音以内（押弦どうし）はスライド（フレットごとに段になって動く。Slide Time）。重ねなければ今までどおりピッキング
+- ビブラート: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす（手は 1 つなので押さえた弦すべてで同じ位相）。
+  長く伸ばした単音・2 音には Auto Vibrato が 0.35 s 遅れてかかり、Mod Wheel（CC 1）なら和音にもすぐかかる。開放弦は揺れない。
+  Vibrato Depth（深さ 1 での上がり幅）・Vibrato Rate、Humanize で速さが漂い深さが 1 音ごとに少し違う
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
@@ -40,6 +43,7 @@ cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute
 cargo run --release --example render -- renders/rock.wav rock drive=0.6 stack_type=1   # パワーコードとミュートのリフ
 cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
 cargo run --release --example render -- renders/legato.wav legato   # ハンマリング・プリング・スライド（ピッキングと交互）
+cargo run --release --example render -- renders/vibrato.wav vibrato   # 長い音の Auto Vibrato、開放弦、Mod Wheel で揺らす和音
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release

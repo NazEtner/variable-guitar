@@ -12,6 +12,9 @@
 //! ±4 半音以内はハンマリング / プリング、±12 半音以内（どちらも押弦）はスライドにする。
 //! 未来は見ない: 前の音を離す前に次の音が来た（重なった）ことだけで決める。DAW で音を少し重ねればレガート、
 //! 重ねなければ今までどおりピッキングになる
+//!
+//! ビブラート（§7.5）: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす。長く伸ばした単音とダブルストップには
+//! Auto Vibrato が遅れてかかり、Mod Wheel（CC 1）なら和音も含めてすぐかかる
 
 use crate::amp::Amp;
 use crate::body::Body;
@@ -21,6 +24,7 @@ use crate::patch::Patch;
 use crate::perform::chords::{self, ChordBook, Voice, MAX_NOTES};
 use crate::perform::humanize::{self, Feel, Moment};
 use crate::perform::stroke::{self, Pendulum, Stroke};
+use crate::perform::vibrato::{VibSettings, VibString, Vibrato};
 use crate::perform::{Fingering, BLOCKED, MAX_FRET};
 use crate::physics::NUM_STRINGS;
 use crate::pickup::{Hum, Rlc};
@@ -51,6 +55,8 @@ const MUTED_STRING_VELOCITY: f32 = 0.7;
 const DEAD_NOTE_VELOCITY: f32 = 0.7;
 /// Palm Mute の CC 番号
 pub const PALM_MUTE_CC: u8 = 20;
+/// ビブラートの深さを送る CC（Mod Wheel）
+pub const MOD_WHEEL_CC: u8 = 1;
 /// これ以内の音程はハンマリング / プリング、これ以内はスライドにする [半音]
 const LEGATO_SEMITONES: i32 = 4;
 const SLIDE_SEMITONES: i32 = 12;
@@ -144,6 +150,9 @@ pub struct Engine {
     palm_cc: f32,
     /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
     press: [f32; NUM_STRINGS],
+    /// CC 1 で受け取ったビブラートの深さ（0 … 1）
+    mod_wheel: f32,
+    vibrato: Vibrato,
     body: Body,
     rlc: Rlc,
     hum: Hum,
@@ -183,6 +192,8 @@ impl Engine {
             bend: 0.0,
             palm_cc: 0.0,
             press: [0.0; NUM_STRINGS],
+            mod_wheel: 0.0,
+            vibrato: Vibrato::default(),
             body: Body::new(),
             rlc: Rlc::default(),
             hum: Hum::default(),
@@ -260,6 +271,16 @@ impl Engine {
         self.palm_cc = value.clamp(0.0, 1.0);
     }
 
+    /// CC 1 の Mod Wheel（0 … 1）。押さえている弦すべてにビブラートをかける
+    pub fn set_mod_wheel(&mut self, value: f32) {
+        self.mod_wheel = value.clamp(0.0, 1.0);
+    }
+
+    /// 弦ごとの今のビブラートの上がり幅 [半音]
+    pub fn vibrato_offsets(&self) -> [f32; NUM_STRINGS] {
+        self.vibrato.offsets()
+    }
+
     /// −1 … 1（ベンドの幅は Patch::bend_range）
     pub fn set_pitch_bend(&mut self, value: f32) {
         self.bend = value.clamp(-1.0, 1.0);
@@ -300,6 +321,8 @@ impl Engine {
         self.bend = 0.0;
         self.palm_cc = 0.0;
         self.press = [0.0; NUM_STRINGS];
+        self.mod_wheel = 0.0;
+        self.vibrato.reset();
     }
 
     pub fn active_strings(&self) -> usize {
@@ -564,6 +587,27 @@ impl Engine {
         }
     }
 
+    /// 手のビブラートを `dt` 秒進め、弦ごとの上がり幅 [半音] を返す
+    fn advance_vibrato(&mut self, patch: &Patch, dt: f32) -> [f32; NUM_STRINGS] {
+        let strings = std::array::from_fn(|s| {
+            let start = self.last_pluck[s].unwrap_or(self.clock);
+            VibString {
+                // 押さえていて、まだ弾き直しを待っていない弦（ミュート弦とデッドノートは開放の位置で触れているだけ）
+                fretted: self.held[s].is_some() && self.pending[s].is_none() && self.strings[s].fret() > 0,
+                age: self.clock.saturating_sub(start) as f32 / self.fs,
+                key: start as u32,
+            }
+        });
+        let set = VibSettings {
+            auto: patch.auto_vibrato,
+            wheel: self.mod_wheel,
+            depth: patch.vibrato_depth,
+            rate: patch.vibrato_rate,
+            humanize: patch.humanize,
+        };
+        self.vibrato.advance(&strings, &set, self.clock as f64 / self.fs as f64, dt)
+    }
+
     /// 弦と駒・ネックを 1 サンプルずつ結合して進め、`buf[..len]` に弦の出力を書く
     fn render_strings(&mut self, len: usize) {
         self.body.prepare(std::array::from_fn(|s| self.strings[s].coupling()));
@@ -605,8 +649,10 @@ impl Engine {
 
             self.resolve();
             let dt = len as f32 / self.fs;
+            let vib = self.advance_vibrato(patch, dt);
             for s in 0..NUM_STRINGS {
                 let string = &mut self.strings[s];
+                string.set_vibrato(2f32.powf(vib[s] / 12.0));
                 string.advance(dt);
                 match self.pending[s] {
                     Some(p) if p.at <= self.clock && p.art != Articulation::Pick => {
@@ -1000,6 +1046,78 @@ mod tests {
         energy(&mut e, &p, 0.15);
         assert_eq!(e.strings[4].fret(), 10);
         assert!(e.strings[4].is_sounding());
+    }
+
+    /// `secs` 秒進めるあいだの、弦ごとのビブラートの上がり幅の最大 [半音]
+    fn max_vibrato(e: &mut Engine, p: &Patch, secs: f32) -> [f32; NUM_STRINGS] {
+        let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+        let mut hi = [0.0f32; NUM_STRINGS];
+        for _ in 0..(secs * 48_000.0 / BLOCK as f32) as usize {
+            e.render(p, &mut l, &mut r);
+            for (h, o) in hi.iter_mut().zip(e.vibrato_offsets()) {
+                *h = h.max(o);
+            }
+        }
+        hi
+    }
+
+    #[test]
+    fn long_fretted_note_gets_auto_vibrato() {
+        let p = Patch { auto_vibrato: 1.0, humanize: 0.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        let frets = strike(&mut e, &p, &[59], 0.8);
+        let s = frets.iter().position(|f| f.is_some_and(|(fret, _)| fret > 0)).expect("fretted");
+        // 弾いた直後は揺れない
+        assert_eq!(max_vibrato(&mut e, &p, 0.3)[s], 0.0);
+        // 伸ばすと Vibrato Depth まで上にだけ揺れる
+        let hi = max_vibrato(&mut e, &p, 1.5)[s];
+        assert!((hi - p.vibrato_depth).abs() < 0.03, "{hi}");
+        // 離せば戻る
+        e.note_off(59);
+        energy(&mut e, &p, 0.2);
+        assert!(e.vibrato_offsets()[s] < 1e-3);
+    }
+
+    #[test]
+    fn open_strings_and_chords_need_the_wheel() {
+        let p = Patch { auto_vibrato: 1.0, humanize: 0.0, ..Patch::default() };
+        // 開放弦は揺れない（Mod Wheel でも）
+        let mut e = Engine::new(48_000.0);
+        e.set_mod_wheel(1.0);
+        strike(&mut e, &p, &[40], 0.8);
+        assert_eq!(max_vibrato(&mut e, &p, 1.5), [0.0; NUM_STRINGS]);
+        // 和音（G のバレー）は Auto ではかからず、Mod Wheel で押さえた弦すべてが揺れる
+        let mut e = Engine::new(48_000.0);
+        let frets = strike(&mut e, &p, &[43, 50, 55, 59, 62, 67], 0.8);
+        assert_eq!(max_vibrato(&mut e, &p, 1.5), [0.0; NUM_STRINGS]);
+        e.set_mod_wheel(1.0);
+        let hi = max_vibrato(&mut e, &p, 1.0);
+        for s in 0..NUM_STRINGS {
+            if frets[s].is_some_and(|(f, _)| f > 0) {
+                assert!(hi[s] > 0.4, "string {s}: {hi:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vibrato_changes_the_sound_only_after_the_delay() {
+        let render = |auto: f32| {
+            let p = Patch { auto_vibrato: auto, amp_on: false, hum: 0.0, ..Patch::default() };
+            let mut e = Engine::new(48_000.0);
+            strike(&mut e, &p, &[59], 0.8);
+            let n = 48_000 * 2;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            e.render(&p, &mut l, &mut r);
+            l
+        };
+        let (a, b) = (render(0.0), render(1.0));
+        let diff = |from: usize, to: usize| {
+            let d: f32 = a[from..to].iter().zip(&b[from..to]).map(|(x, y)| (x - y) * (x - y)).sum();
+            let e: f32 = a[from..to].iter().map(|x| x * x).sum();
+            d / e
+        };
+        assert!(diff(0, 14_000) < 1e-9, "{}", diff(0, 14_000));
+        assert!(diff(72_000, 96_000) > 0.1, "{}", diff(72_000, 96_000));
     }
 
     #[test]

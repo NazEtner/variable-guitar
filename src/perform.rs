@@ -6,10 +6,12 @@
 //! - コードフォームの辞書（§7.2）: [`chords`]
 //! - ストロークの振り子（§7.3）: [`stroke`]
 //! - 揺らぎ（§7.5）: [`humanize`]
+//! - ビブラート（§7.5）: [`vibrato`]
 
 pub mod chords;
 pub mod humanize;
 pub mod stroke;
+pub mod vibrato;
 
 use crate::physics::{NUM_STRINGS, OPEN_NOTES};
 

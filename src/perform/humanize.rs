@@ -37,13 +37,14 @@ const DRIFT_PERIODS: [f64; 4] = [8.0, 4.0, 2.0, 1.0];
 
 /// 揺らぎの種類（種を分ける）
 #[derive(Clone, Copy)]
-enum Channel {
+pub(crate) enum Channel {
     Pos = 1,
     Angle = 2,
     Force = 3,
     Delay = 4,
     Step = 5,
     Press = 6,
+    VibratoRate = 7,
 }
 
 /// 弾く瞬間。`time` は漂う状態を読む時刻 [s]、`key` は 1 音ごとの揺らぎの種にする位置
@@ -76,7 +77,7 @@ impl Moment {
 }
 
 /// 漂う手の状態（−1 … 1）。周期の長い成分ほど大きい
-fn drift(ch: Channel, t: f64) -> f32 {
+pub(crate) fn drift(ch: Channel, t: f64) -> f32 {
     let mut sum = 0.0;
     let mut total = 0.0;
     for (o, &period) in DRIFT_PERIODS.iter().enumerate() {

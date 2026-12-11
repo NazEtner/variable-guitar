@@ -160,8 +160,10 @@ pub struct GuitarString {
     radius: [[f32; MAX_MODES]; POLS],
     /// |z_n|² → ΔT/T: E A_core k_n² / (8 T)
     tm_coef: [f32; MAX_MODES],
-    /// 今の回転に掛かっている張力変調の比 √(1 + ΔT/T)
+    /// 今の回転に掛かっている張力変調の比 √(1 + ΔT/T)（ビブラートの比も掛けたもの）
     tm_applied: f32,
+    /// ビブラートで張力を上げた分の音程の比（1 = なし、§7.5）
+    vib: f32,
     /// ピックアップごとの、Re z → 変位 [m] の重み（開口とコイルの幅で平均したモードの形）
     pu_y: [[f32; MAX_MODES]; PICKUPS],
     /// ピックアップごと・偏波ごとの、Im z → 速度の重み（−φ·f、単位をそろえるため kHz で）
@@ -236,6 +238,7 @@ impl GuitarString {
             radius: [[0.0; MAX_MODES]; POLS],
             tm_coef: [0.0; MAX_MODES],
             tm_applied: 1.0,
+            vib: 1.0,
             pu_y: [[0.0; MAX_MODES]; PICKUPS],
             pu_v: [[[0.0; MAX_MODES]; POLS]; PICKUPS],
             pu_mix: [0.0; PICKUPS],
@@ -371,6 +374,7 @@ impl GuitarString {
         self.pick = None;
         self.strike = None;
         self.slide = None;
+        self.vib = 1.0;
     }
 
     fn length(&self, p: &Patch) -> f32 {
@@ -476,6 +480,12 @@ impl GuitarString {
         self.modulate_tension(p.tension_mod);
     }
 
+    /// ビブラートの音程の比（≥ 1）。指が弦を押し上げて張力が上がる分を、張力変調と同じく
+    /// 全モードの回転の角度に掛ける（B や重みは変えない。1 半音以下なら差は聞こえない）。次の `update` で効く
+    pub fn set_vibrato(&mut self, ratio: f32) {
+        self.vib = ratio.max(1.0);
+    }
+
     /// 張力変調: 今の振幅から ΔT/T を求め、全モードの回転の角度を √(1 + ΔT/T) 倍にする。
     /// 2 乗は 1 周期で平均した |z|²/2 を使う（|z| は振幅）ので、音程はゆっくり動く
     fn modulate_tension(&mut self, amount: f32) {
@@ -490,7 +500,7 @@ impl GuitarString {
                 x += self.tm_coef[k] * a2;
             }
         }
-        let g = (1.0 + scale * x).sqrt();
+        let g = (1.0 + scale * x).sqrt() * self.vib;
         if (g - self.tm_applied).abs() < TENSION_MOD_STEP {
             return;
         }
