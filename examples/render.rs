@@ -3,6 +3,7 @@
 //! ```text
 //! cargo run --release --example render -- <出力.wav> demo [名前=値 ...]
 //! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
+//! cargo run --release --example render -- <出力.wav> chug [名前=値 ...]   （CC なしの低音の刻み。Auto Palm Mute が乗る / 離れる）
 //! cargo run --release --example render -- <出力.wav> repeat [名前=値 ...]   （同じ音の連打）
 //! cargo run --release --example render -- <出力.wav> legato [名前=値 ...]   （ハンマリング・プリング・スライド。重ねないで弾いた同じフレーズと交互）
 //! cargo run --release --example render -- <出力.wav> strum [名前=値 ...]   （8 分のストロークのパターン。前半は短く切り、後半は伸ばす）
@@ -346,6 +347,53 @@ fn vibrato() -> (Vec<Ev>, f32) {
     (ev, t * spb)
 }
 
+/// Auto Palm Mute（§7.4）: CC を送らずに低音を刻む。短く切れば手のひらが少しずつ乗り、
+/// アクセントや伸ばした音では離れる。同じ刻みを長めに（重ねずに伸ばして）弾くと乗らない
+fn chug() -> (Vec<Ev>, f32, f32) {
+    let mut ev: Vec<Ev> = vec![];
+    let e5: &[u8] = &[40, 47, 52];
+    let g5: &[u8] = &[43, 50, 55];
+    let chord = |ev: &mut Vec<Ev>, t: f32, len: f32, c: &[u8], v: f32| {
+        for &n in c {
+            ev.push((t, len, n, v));
+        }
+    };
+    let mut t = 0.0;
+    // 1. E5 を 8 分で短く刻み（強弱を交互）、最後は強く弾いて伸ばす（アクセントで離れる）
+    for _ in 0..2 {
+        for i in 0..7 {
+            chord(&mut ev, t, 0.25, e5, if i % 2 == 0 { 0.85 } else { 0.6 });
+            t += 0.5;
+        }
+        chord(&mut ev, t, 3.0, g5, 1.0);
+        t += 4.5;
+    }
+    // 2. ギャロップを短く刻み、同じ強さの E5 を伸ばす（次の拍を過ぎると手のひらが離れる）
+    for _ in 0..4 {
+        chord(&mut ev, t, 0.3, e5, 0.85);
+        chord(&mut ev, t + 0.5, 0.15, e5, 0.65);
+        chord(&mut ev, t + 0.75, 0.15, e5, 0.7);
+        t += 1.0;
+    }
+    chord(&mut ev, t, 3.0, e5, 0.85);
+    t += 4.0;
+    // 3. 6 弦開放の 16 分: 短く切る → 長めに弾く（乗らない）
+    for len in [0.12, 0.245] {
+        for i in 0..16 {
+            ev.push((t, len, 40, if i % 4 == 0 { 0.85 } else { 0.7 }));
+            t += 0.25;
+        }
+        t += 1.0;
+    }
+    t += 1.0;
+    let bpm = CHUG_BPM;
+    let spb = 60.0 / bpm;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, t * spb, bpm)
+}
+
+const CHUG_BPM: f32 = 120.0;
+
 fn main() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
@@ -355,7 +403,7 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | rock | repeat | legato | strum | vibrato | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | chug | repeat | legato | strum | vibrato | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
@@ -383,6 +431,10 @@ fn main() {
         }
         "rock" => {
             let (e, s, bpm) = rock();
+            (e, s, 3, bpm)
+        }
+        "chug" => {
+            let (e, s, bpm) = chug();
             (e, s, 3, bpm)
         }
         "note" => {
@@ -444,6 +496,7 @@ fn main() {
             "economy_picking" => p.economy_picking = v != 0.0,
             "channel_strings" => p.channel_strings = v != 0.0,
             "palm_mute" => p.palm_mute = v,
+            "auto_palm_mute" => p.auto_palm_mute = v,
             "palm_position" => p.palm_position = v,
             "mute_amount" => p.mute_amount = v,
             "dead_note_threshold" => p.dead_note_threshold = v,

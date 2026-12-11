@@ -6,7 +6,7 @@
 //! ミュート（§7.7）は弦に触れる指（excite.rs の `Touch`）で作る:
 //! - ストロークの途中にある使わない弦は、左手が触れたまま弾かれる（ミュート弦）
 //! - ベロシティが Dead Note Threshold 以下のノートは、押さえずに触れたまま弾く（デッドノート）
-//! - Palm Mute（ノブか CC 20）で、手のひらを駒の近くに乗せる
+//! - Palm Mute（ノブか CC 20）で、手のひらを駒の近くに乗せる。低音を短く刻んでいれば Auto Palm Mute が少しずつ乗せる（§7.4）
 //!
 //! レガート（§7.4、Auto Legato）: 単音を押さえたまま次の単音が来て、同じ弦で届くなら、ピッキングせずに
 //! ±4 半音以内はハンマリング / プリング、±12 半音以内（どちらも押弦）はスライドにする。
@@ -27,6 +27,7 @@ use crate::fx::{chorus::Chorus, comp::Compressor, delay, delay::Delay, overdrive
 use crate::patch::Patch;
 use crate::perform::chords::{self, ChordBook, Voice, MAX_NOTES};
 use crate::perform::humanize::{self, Feel, Moment};
+use crate::perform::palm::AutoPalm;
 use crate::perform::stroke::{self, Pendulum, Stroke};
 use crate::perform::vibrato::{VibSettings, VibString, Vibrato};
 use crate::perform::{Fingering, BLOCKED, MAX_FRET};
@@ -71,6 +72,10 @@ const GHOST_GRACE: f32 = 0.003;
 const GHOST_LATE: f64 = 0.1;
 /// アップのゴーストストロークが当たる弦の数（高い弦から）
 const GHOST_UP_STRINGS: usize = 4;
+/// Auto Palm Mute で刻みとみなすストローク: 最低弦がこの弦（0 = 1 弦）以下の番号で、弾く弦の範囲がこの本数以内
+/// （6〜4 弦が最低弦の単音・パワーコード）
+const CHUG_LOWEST_STRING: usize = 3;
+const CHUG_MAX_SPAN: usize = 3;
 /// Palm Mute の CC 番号
 pub const PALM_MUTE_CC: u8 = 20;
 /// ビブラートの深さを送る CC（Mod Wheel）
@@ -181,6 +186,10 @@ pub struct Engine {
     bend: f32,
     /// CC で受け取った Palm Mute（0 … 1）
     palm_cc: f32,
+    /// 低音の刻みで自動で乗せる手のひら（§7.4）
+    auto_palm: AutoPalm,
+    /// CC 20 を受け取った（手のひらを明示しているので、自動では乗せない）
+    palm_manual: bool,
     /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
     press: [f32; NUM_STRINGS],
     /// 指を緩めたばかりで、次のブロックの頭で浮き上がらせる弦（値は押さえていたフレット、§7.7 の 3）
@@ -227,6 +236,8 @@ impl Engine {
             transport: None,
             bend: 0.0,
             palm_cc: 0.0,
+            auto_palm: AutoPalm::default(),
+            palm_manual: false,
             press: [0.0; NUM_STRINGS],
             lifting: [None; NUM_STRINGS],
             mod_wheel: 0.0,
@@ -284,6 +295,9 @@ impl Engine {
                 }
             }
         }
+        if self.held.iter().all(Option::is_none) {
+            self.auto_palm.release(self.clock);
+        }
     }
 
     /// 弦を止める（§7.7 の 3）。押さえていた弦は指を緩めてその位置に触れたまま、開放弦は手の位置の指を乗せる。
@@ -318,9 +332,11 @@ impl Engine {
         self.transport.map(|(b, c)| b + (clock.saturating_sub(c)) as f64 / self.fs as f64 * self.tempo as f64 / 60.0)
     }
 
-    /// CC 20 の Palm Mute（0 … 1）。ノブの値と大きいほうが効く
+    /// CC 20 の Palm Mute（0 … 1）。ノブの値と大きいほうが効く。
+    /// 一度受け取ったら、リセットまで Auto Palm Mute は乗せない（手のひらを明示している）
     pub fn set_palm_mute(&mut self, value: f32) {
         self.palm_cc = value.clamp(0.0, 1.0);
+        self.palm_manual = true;
     }
 
     /// CC 1 の Mod Wheel（0 … 1）。押さえている弦すべてにビブラートをかける
@@ -373,6 +389,8 @@ impl Engine {
         self.body.reset();
         self.bend = 0.0;
         self.palm_cc = 0.0;
+        self.auto_palm.reset();
+        self.palm_manual = false;
         self.press = [0.0; NUM_STRINGS];
         self.lifting = [None; NUM_STRINGS];
         self.mod_wheel = 0.0;
@@ -440,6 +458,7 @@ impl Engine {
             };
             if let Some((note, velocity, only)) = single {
                 if let Some((s, fret, art)) = self.legato_target(note, only) {
+                    self.auto_palm.lift();
                     self.start_legato(s, note, fret, velocity, art);
                     return;
                 }
@@ -488,6 +507,7 @@ impl Engine {
                 let beat = self.beat_at(now);
                 let dir = self.pendulum.next(beat, now, self.fs, self.patch.economy_picking, single);
                 // 揺らぎ（§7.5）: 拍の位置と速さで力を変え、ストローク全体を少し遅らせる
+                self.auto_palm_stroke(&voices, count);
                 let amount = self.patch.humanize;
                 let moment = Moment::new(beat, self.tempo, now, self.fs);
                 let since = self.stroke.map(|st| now.saturating_sub(st.start) as f32 / self.fs);
@@ -574,6 +594,15 @@ impl Engine {
             _ => return None,
         };
         Some((s, fret, art))
+    }
+
+    /// 新しいストロークで、低音の刻みなら手のひらを乗せる量を決める（§7.4）。デッドノートも刻みに数える
+    fn auto_palm_stroke(&mut self, voices: &[Option<Voice>; NUM_STRINGS], count: usize) {
+        let low = (0..NUM_STRINGS).rev().find(|&s| voices[s].is_some());
+        let high = (0..NUM_STRINGS).find(|&s| voices[s].is_some());
+        let chug = matches!((low, high), (Some(l), Some(h)) if l >= CHUG_LOWEST_STRING && l - h < CHUG_MAX_SPAN);
+        let mean = voices.iter().flatten().map(|v| v.velocity).sum::<f32>() / count.max(1) as f32;
+        self.auto_palm.stroke(self.clock, chug, mean, self.fs, self.patch.auto_palm_mute);
     }
 
     /// ハンマリング / プリング / スライドを予約する。ストロークの振り子は進めない（右手は弾かない）
@@ -785,13 +814,15 @@ impl Engine {
         // ハムはコイルの中で生じるので、弦の信号と一緒に RLC を通す（1 V = 1 / OUTPUT_SCALE）
         self.hum.update(patch, self.fs, 1.0 / OUTPUT_SCALE);
         let bend = self.bend * patch.bend_range;
-        let palm = Touch::palm(patch.palm_mute.max(self.palm_cc), patch.palm_position);
         let mut start = 0;
         while start < left.len() {
             let len = BLOCK.min(left.len() - start);
 
             self.resolve();
             self.ghost_strokes();
+            self.auto_palm.hold(self.clock, self.fs, len as f32 / self.fs);
+            let auto = if self.palm_manual { 0.0 } else { self.auto_palm.amount() };
+            let palm = Touch::palm(patch.palm_mute.max(self.palm_cc).max(auto), patch.palm_position);
             let dt = len as f32 / self.fs;
             let vib = self.advance_vibrato(patch, dt);
             for s in 0..NUM_STRINGS {
@@ -1087,6 +1118,40 @@ mod tests {
         energy(&mut e, &p, 0.1);
         let cc = energy(&mut e, &p, 0.5);
         assert!((cc / palm - 1.0).abs() < 0.01, "{cc} vs {palm}");
+    }
+
+    /// `notes` を 0.15 s ごとに 8 回、0.06 s ずつ短く刻む。最後のストロークの 0.06 s のエネルギーと、乗せた手のひらの量
+    fn chugged(p: &Patch, notes: &[u8]) -> (f32, f32) {
+        let mut e = Engine::new(48_000.0);
+        energy(&mut e, p, 0.01);
+        let mut last = 0.0;
+        for _ in 0..8 {
+            for &n in notes {
+                e.note_on(n, 0.8);
+            }
+            last = energy(&mut e, p, 0.06);
+            for &n in notes {
+                e.note_off(n);
+            }
+            energy(&mut e, p, 0.09);
+        }
+        (last, e.auto_palm.amount())
+    }
+
+    #[test]
+    fn short_low_chugs_get_the_palm() {
+        let p = Patch { amp_on: false, humanize: 0.0, ..Patch::default() };
+        let off = Patch { auto_palm_mute: 0.0, ..p };
+        // E5 のパワーコードを短く刻むと手のひらが乗り、高域が落ちて小さくなる
+        let (muted, amount) = chugged(&p, &[40, 47, 52]);
+        let (open, none) = chugged(&off, &[40, 47, 52]);
+        assert!(amount > 0.4 && none == 0.0, "{amount} {none}");
+        assert!(muted < open * 0.8, "{muted} vs {open}");
+        // オープンコードのストロークは刻みにしない（ビット単位で同じ）
+        let e = [40, 47, 52, 56, 59, 64];
+        let (a, amount) = chugged(&p, &e);
+        let (b, _) = chugged(&off, &e);
+        assert!(amount == 0.0 && a == b, "{amount} {a} {b}");
     }
 
     /// 同じ音を 8 分で `n` 回弾き、弾くたびの（遅れ [サンプル], ベロシティ, ピックの位置のずれ）を返す

@@ -15,6 +15,8 @@
   エコノミーピッキング、MIDI チャンネル = 弦番号の指定
 - ミュートの指（弦に触れた点の抵抗とばねを陰的に解く）: ストロークの途中の使わない弦はミュート弦、
   弱いノート（Dead Note Threshold 以下）はデッドノート。Palm Mute（ノブか CC 20）で手のひらを駒の近くに乗せる
+- Auto Palm Mute: 6〜4 弦の単音・パワーコードを同じリズムで短く刻んでいたら、手のひらを少しずつ乗せる（4 つ目から）。
+  強いアクセントや、次の刻みを過ぎて伸ばした音では離れる。長めに弾いた刻みには乗らない。CC 20 を送れば自動では乗らない
 - 弦を止める（Release Touch）: ノートオフで押さえていた指を緩め、弦はフレットから離れて開放の長さに戻り、指は同じ位置に触れたまま止める。
   たわんでいた弦が浮き上がる小さな音が出る（減衰した音を離すと聞こえ、刻みでは和音に隠れる）。開放弦は手の位置の指を乗せて止める。
   短く切った和音は −40 dB まで 55 → 25〜30 ms で止まる。0 で触れずに Release の速さで減衰させるだけ（これまでと同じ）
@@ -46,6 +48,7 @@ cargo run --release --example render -- renders/fret7.wav note 52 0.8 6 string=5
 cargo run --release --example render -- renders/full.wav demo shape_fidelity=1   # 3 音のコードもフォームを丸ごと鳴らす
 cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute=0.5   # パームミュート
 cargo run --release --example render -- renders/rock.wav rock drive=0.6 stack_type=1   # パワーコードとミュートのリフ
+cargo run --release --example render -- renders/chug.wav chug   # CC なしの低音の刻み（Auto Palm Mute が乗る / 離れる）
 cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
 cargo run --release --example render -- renders/legato.wav legato   # ハンマリング・プリング・スライド（ピッキングと交互）
 cargo run --release --example render -- renders/strum.wav strum ghost_strokes=1   # 8 分のパターン（前半は短く切ってゴーストストローク、後半は伸ばす）

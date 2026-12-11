@@ -88,6 +88,8 @@ pub struct Patch {
     pub channel_strings: bool,
     /// 手のひらを駒の近くに乗せる強さ（0 … 1）
     pub palm_mute: f32,
+    /// 低音を短く刻んでいたら自動で手のひらを乗せる量（0 … 1、§7.4）
+    pub auto_palm_mute: f32,
     /// 手のひらの位置（駒から [m]）
     pub palm_position: f32,
     /// 自動で出すミュート音（ミュート弦・デッドノート）の量（1 = 実物程度）
@@ -219,6 +221,7 @@ impl Default for Patch {
             economy_picking: false,
             channel_strings: false,
             palm_mute: 0.0,
+            auto_palm_mute: 0.5,
             palm_position: 0.010,
             mute_amount: 1.0,
             ghost_strokes: 0.2,

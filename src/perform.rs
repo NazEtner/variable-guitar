@@ -7,9 +7,11 @@
 //! - ストロークの振り子（§7.3）: [`stroke`]
 //! - 揺らぎ（§7.5）: [`humanize`]
 //! - ビブラート（§7.5）: [`vibrato`]
+//! - Auto Palm Mute（§7.4）: [`palm`]
 
 pub mod chords;
 pub mod humanize;
+pub mod palm;
 pub mod stroke;
 pub mod vibrato;
 

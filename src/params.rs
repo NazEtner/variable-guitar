@@ -94,6 +94,8 @@ pub struct VariableGuitarParams {
     pub channel_strings: BoolParam,
     #[id = "palm"]
     pub palm_mute: FloatParam,
+    #[id = "autopalm"]
+    pub auto_palm_mute: FloatParam,
     #[id = "palmpos"]
     pub palm_position: FloatParam,
     #[id = "muteamt"]
@@ -278,6 +280,7 @@ impl Default for VariableGuitarParams {
             economy_picking: BoolParam::new("Economy Picking", false),
             channel_strings: BoolParam::new("Channel = String", false),
             palm_mute: lin_param("Palm Mute", 0.0, 0.0, 1.0, "", 2),
+            auto_palm_mute: lin_param("Auto Palm Mute", 0.5, 0.0, 1.0, "", 2),
             palm_position: lin_param("Palm Position", 10.0, 2.0, 80.0, " mm", 1),
             mute_amount: lin_param("Mute Amount", 1.0, 0.0, 2.0, "×", 2),
             ghost_strokes: lin_param("Ghost Strokes", 0.2, 0.0, 1.0, "", 2),
@@ -395,6 +398,7 @@ impl VariableGuitarParams {
             economy_picking: self.economy_picking.value(),
             channel_strings: self.channel_strings.value(),
             palm_mute: self.palm_mute.value(),
+            auto_palm_mute: self.auto_palm_mute.value(),
             palm_position: self.palm_position.value() * 1e-3,
             mute_amount: self.mute_amount.value(),
             ghost_strokes: self.ghost_strokes.value(),
