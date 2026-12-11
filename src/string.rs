@@ -33,7 +33,10 @@
 
 use std::f32::consts::TAU;
 
-use crate::excite::{Pluck, Touch, LEFT_MUTE_POINTS, MAX_CONTACT_TIME, PALM_POINTS, PICK_DAMPING};
+use crate::excite::{
+    hammer_depth, Pluck, Touch, FINGER_BEHIND_FRET, HAMMER_COUPLING, HAMMER_FLESH_TIME, HAMMER_SPEED_MAX, HAMMER_SPEED_MIN, LEFT_MUTE_POINTS,
+    MAX_CONTACT_TIME, PALM_POINTS, PICK_DAMPING, PULL_ANGLE,
+};
 use crate::pickup::sinc;
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
@@ -67,6 +70,11 @@ const AGE_OVAL: f32 = 0.0015;
 const AGE_LOSS_FLAT: f32 = 0.3;
 const AGE_LOSS_HF: f32 = 2.5;
 
+/// スライド（docs/DESIGN.md §7.4）: 指がフレットの線をこれだけ越えると、次のフレットで弦が切られる [フレット]
+const SLIDE_STEP_AT: f32 = 0.25;
+/// スライド中は押さえる力が弱く、弦がフレットの線を移るのに少し時間がかかる [s]
+const SLIDE_GLIDE: f32 = 0.002;
+
 /// 偏波（0 = 垂直、1 = 水平）
 const POLS: usize = 2;
 
@@ -98,11 +106,33 @@ struct Pick {
     phase: PickPhase,
 }
 
+/// スライドで指が動いているあいだの状態
+#[derive(Clone, Copy, Debug)]
+struct Slide {
+    /// 指の位置の始まりと終わり [フレット]
+    from: f32,
+    to: u8,
+    /// 動き始めてからの時間と、かかる時間 [s]
+    t: f32,
+    dur: f32,
+}
+
+/// ハンマリングで指が弦をフレットまで押し下げているあいだの状態。
+/// ナット側の端（押さえたフレット）の速度は `samples` サンプルかけて 0 → `peak` → 0 と sin² の形で動く
+#[derive(Clone, Copy, Debug)]
+struct Strike {
+    peak: f32,
+    samples: u32,
+    /// 次に足すサンプルの番号（1 から）
+    i: u32,
+}
+
 /// モードの係数を決める入力。これが変わったときだけ係数を計算し直す
 #[derive(Clone, Copy, PartialEq)]
 struct Inputs {
     patch: Patch,
-    fret: u8,
+    /// 弦を切っている位置 [フレット]（スライド中は小数）
+    pos: f32,
     released: bool,
     bend: f32,
     fs: f32,
@@ -160,9 +190,13 @@ pub struct GuitarString {
     props: Option<StringProps>,
 
     fret: u8,
+    /// 弦を切っている位置 [フレット]。ふだんは `fret` と同じで、スライド中だけ小数になる
+    pos: f32,
+    slide: Option<Slide>,
+    strike: Option<Strike>,
     released: bool,
 
-    touches: [Option<Touch>; TOUCH_SLOTS],
+    touches:[Option<Touch>; TOUCH_SLOTS],
     /// 触れている点ごとのモードの形 sin(k_n x)
     tphi: [[f32; MAX_MODES]; MAX_POINTS],
     /// 点ごとの R + K·dt と K
@@ -219,6 +253,9 @@ impl GuitarString {
             inputs: None,
             props: None,
             fret: 0,
+            pos: 0.0,
+            slide: None,
+            strike: None,
             released: true,
             touches: [None; TOUCH_SLOTS],
             tphi: [[0.0; MAX_MODES]; MAX_POINTS],
@@ -255,16 +292,72 @@ impl GuitarString {
     /// 押弦位置を変える（0 = 開放）。次の `update` で弦長が変わる
     pub fn set_fret(&mut self, fret: u8) {
         self.fret = fret;
+        self.pos = fret as f32;
+        self.slide = None;
         self.released = false;
+    }
+
+    /// ハンマリング（docs/DESIGN.md §7.4）: 指で弦をフレットまで叩きつける。鳴っている振動はそのまま新しい弦長に移り、
+    /// 押さえたフレット（ナット側の端）が、弦がそのフレットの上にあった高さだけ動いて止まる分が新しく加わる
+    /// （端の動きは駒やネックの動きと同じくモードへの強制として入る）。指が速いほど短い時間で押し下げるので明るく大きい。
+    /// 次の `update` で弦長が変わる
+    pub fn hammer(&mut self, fret: u8, velocity: f32, fs: f32) {
+        let depth = hammer_depth(self.pos, fret as f32);
+        self.set_fret(fret);
+        let speed = HAMMER_SPEED_MIN * (HAMMER_SPEED_MAX / HAMMER_SPEED_MIN).powf(velocity.clamp(0.0, 1.0));
+        let time = depth / speed + HAMMER_FLESH_TIME;
+        let samples = ((time * fs).round() as u32).max(2);
+        // sin² の速度を積分すると peak · time / 2 = depth
+        self.strike = Some(Strike { peak: 2.0 * depth / time * HAMMER_COUPLING, samples, i: 1 });
+        // 弦が短くなるとモードは減るだけなので、今の数で足りる
+        self.n_live = self.n_modes;
+    }
+
+    /// プリング（§7.4）: `from` を押さえていた指が弦を横に引っかけて離す。先に `set_fret` と `update` で
+    /// 新しい弦長（低いフレット）にしておくこと。指先は前のフレットよりナット側にある
+    pub fn pull_off(&mut self, p: &Patch, from: u8, velocity: f32) {
+        let l = self.length(p);
+        let x = p.scale * 2f32.powf(-(from as f32) / 12.0) + FINGER_BEHIND_FRET;
+        let pluck = Pluck::finger(velocity, x.min(l), l);
+        let (sh, cv) = PULL_ANGLE.sin_cos();
+        self.start_pick(pluck, [cv, sh], l);
+    }
+
+    /// スライド（§7.4）: 押さえたまま指を `to` まで `dur` 秒で動かす。弦はフレットの線で切られるので、
+    /// 音程は半音ずつ段になって動く（`advance` で進める）
+    pub fn slide_to(&mut self, to: u8, dur: f32) {
+        self.slide = Some(Slide { from: self.pos, to, t: 0.0, dur: dur.max(1e-3) });
+        self.released = false;
+    }
+
+    /// スライドを `dt` 秒進める（ブロックの頭、`update` の前に呼ぶ）
+    pub fn advance(&mut self, dt: f32) {
+        let Some(mut sl) = self.slide else { return };
+        sl.t += dt;
+        // 指は加速して減速する
+        let u = (sl.t / sl.dur).min(1.0);
+        let finger = sl.from + (sl.to as f32 - sl.from) * u * u * (3.0 - 2.0 * u);
+        // 指のすぐ駒側のフレットの線が弦を切る（指が k − 1 と k の線のあいだにあれば k フレット）
+        let (lo, hi) = (sl.from.min(sl.to as f32).round(), sl.from.max(sl.to as f32).round());
+        let cut = (finger - SLIDE_STEP_AT).ceil().clamp(lo, hi);
+        self.fret = cut as u8;
+        let a = 1.0 - (-dt / SLIDE_GLIDE).exp();
+        self.pos += (cut - self.pos) * a;
+        if u >= 1.0 && (self.pos - sl.to as f32).abs() < 1e-3 {
+            self.set_fret(sl.to);
+        } else {
+            self.slide = Some(sl);
+        }
     }
 
     /// 指を離す（弦を止める）
     pub fn release(&mut self) {
         self.released = true;
+        self.slide = None;
     }
 
     pub fn is_sounding(&self) -> bool {
-        self.n_live > 0 || self.pick.is_some()
+        self.n_live > 0 || self.pick.is_some() || self.strike.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -276,17 +369,19 @@ impl GuitarString {
         self.released = true;
         self.touches = [None; TOUCH_SLOTS];
         self.pick = None;
+        self.strike = None;
+        self.slide = None;
     }
 
     fn length(&self, p: &Patch) -> f32 {
-        p.scale * 2f32.powf(-(self.fret as f32) / 12.0)
+        p.scale * 2f32.powf(-self.pos / 12.0)
     }
 
     /// ブロックの頭で呼ぶ。入力が変わっていれば周波数・減衰・重みを計算し直す
     pub fn update(&mut self, p: &Patch, bend: f32, fs: f32) {
         // 弦に関係しないノブ（音量・演奏・アンプ）が動いても計算し直さない
         let patch = p.string_part();
-        let inputs = Inputs { patch, fret: self.fret, released: self.released, bend, fs, touches: self.touches };
+        let inputs = Inputs { patch, pos: self.pos, released: self.released, bend, fs, touches: self.touches };
         if self.inputs == Some(inputs) {
             self.modulate_tension(p.tension_mod);
             return;
@@ -305,7 +400,7 @@ impl GuitarString {
         let bend_ratio = 2f32.powf(bend / 12.0);
         let f0 = f_open * p.scale / l * bend_ratio;
         let b = s.b_open * (p.scale / l).powi(2) / (bend_ratio * bend_ratio);
-        let fretted = self.fret > 0;
+        let fretted = self.pos > 0.0;
         let release_rate = if self.released { 6.91 / p.release.max(1e-3) } else { 0.0 };
         let tension = s.tension * bend_ratio * bend_ratio;
         // 端の抵抗分による減衰 σ = (T/l)·Re Y（どの部分音にも同じだけ効く）
@@ -529,14 +624,34 @@ impl GuitarString {
         let pluck = Pluck::new(p, velocity, l);
         let (sv, ch) = p.pick_angle.sin_cos();
         let sv = if stroke == Stroke::Up { -sv } else { sv };
+        self.start_pick(pluck, [ch, sv], l);
+    }
+
+    /// ピックか指（`share` は押す向きの垂直・水平の成分）が弦に向かって動き始める
+    fn start_pick(&mut self, pluck: Pluck, share: [f32; POLS], l: f32) {
         for k in 0..self.n_modes {
             let nf = (k + 1) as f32;
             let u = nf * std::f32::consts::PI;
             self.pphi[k] = (u * pluck.alpha).sin() * sinc(0.5 * u * pluck.edge / l);
         }
         self.pick_n = usize::MAX;
-        self.pick = Some(Pick { pluck, share: [ch, sv], tip: -pluck.gap, elapsed: 0.0, phase: PickPhase::Pushing });
+        self.pick = Some(Pick { pluck, share, tip: -pluck.gap, elapsed: 0.0, phase: PickPhase::Pushing });
         self.n_live = self.n_modes;
+    }
+
+    /// ハンマリングの指が押し下げているあいだ、ナット側の端の速度の変化をモードに足す（1 サンプル分、垂直偏波だけ）
+    #[inline]
+    fn apply_strike(&mut self, n: usize) {
+        let Some(mut st) = self.strike else { return };
+        let shape = |i: u32| (std::f32::consts::PI * i as f32 / st.samples as f32).sin().powi(2);
+        let dv = st.peak * (shape(st.i) - shape(st.i - 1));
+        st.i += 1;
+        self.strike = (st.i <= st.samples).then_some(st);
+        for k in 0..n {
+            let d = self.cn[0][k] * dv;
+            self.zr[0][k] -= self.pi[0][k] * d;
+            self.zi[0][k] += self.pr[0][k] * d;
+        }
     }
 
     /// ピックの接触を解いて、モードの速度に返す（1 サンプル分）
@@ -622,6 +737,9 @@ impl GuitarString {
         }
         if self.pick.is_some() {
             self.apply_pick(n);
+        }
+        if self.strike.is_some() {
+            self.apply_strike(n);
         }
         // ピックアップの上の変位と速度 [ピックアップ][偏波]（Δẇ を足し終えた、回す前の状態から）
         let mut y = [[0.0; POLS]; PICKUPS];
@@ -727,8 +845,8 @@ impl GuitarString {
     /// ブロックの終わりに呼ぶ。消えたモードを計算から外す
     pub fn end_block(&mut self) {
         self.flush();
-        // ピックが当たっているあいだは、まだ静かでもすべてのモードを計算する
-        self.n_live = if self.pick.is_some() { self.n_modes } else { self.live_modes() };
+        // ピックや指が当たっているあいだは、まだ静かでもすべてのモードを計算する
+        self.n_live = if self.pick.is_some() || self.strike.is_some() { self.n_modes } else { self.live_modes() };
     }
 
     /// 出力への寄与が `SILENCE` を超えている最も高いモードの番号 + 1
@@ -1029,6 +1147,124 @@ mod tests {
         let diff = |x: &[f32], y: &[f32]| rms(&x.iter().zip(y).map(|(u, v)| u - v).collect::<Vec<_>>()) / rms(y);
         assert!(diff(&a, &b) > 0.05, "{}", diff(&a, &b));
         assert!(diff(&a, &fresh) > 0.05, "{}", diff(&a, &fresh));
+    }
+
+    /// ブロックごとに `secs` 秒進めて出力を返す
+    fn run(s: &mut GuitarString, p: &Patch, secs: f32) -> Vec<f32> {
+        let fs = 48_000.0;
+        let mut out = vec![];
+        for _ in 0..(secs * fs / 32.0) as usize {
+            s.advance(32.0 / fs);
+            s.update(p, 0.0, fs);
+            for _ in 0..32 {
+                let y = s.step().0;
+                assert!(y.is_finite());
+                out.push(y);
+            }
+            s.end_block();
+        }
+        out
+    }
+
+    /// 静かな 5 弦（A2）の 5 フレットを鳴らした最初の 0.5 s: ピックで弾くか、開放からハンマリングするか
+    fn hammer_vs_pick(velocity: f32) -> (f32, f32) {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(4);
+        s.set_fret(5);
+        s.update(&p, 0.0, fs);
+        s.pluck(&p, velocity, Stroke::Down);
+        let pick = rms(&run(&mut s, &p, 0.5));
+        let mut s = GuitarString::new(4);
+        s.set_fret(0);
+        s.update(&p, 0.0, fs);
+        s.hammer(5, velocity, fs);
+        let hammer = rms(&run(&mut s, &p, 0.5));
+        assert!(s.strike.is_none(), "the finger lands on the fret");
+        (hammer, pick)
+    }
+
+    #[test]
+    fn hammer_on_sounds_softer_than_a_pick() {
+        let (soft, _) = hammer_vs_pick(0.3);
+        let (hard, pick) = hammer_vs_pick(0.8);
+        let db = 20.0 * (hard / pick).log10();
+        eprintln!("hammer {db:.1} dB vs pick, soft/hard {:.1} dB", 20.0 * (soft / hard).log10());
+        assert!((-20.0..-3.0).contains(&db), "{db} dB");
+        assert!(soft < hard * 0.7, "{soft} vs {hard}");
+    }
+
+    #[test]
+    fn hammer_on_carries_the_ringing_string_to_the_new_fret() {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(4);
+        s.set_fret(0);
+        s.update(&p, 0.0, fs);
+        s.pluck(&p, 0.8, Stroke::Down);
+        run(&mut s, &p, 0.3);
+        s.hammer(2, 0.0, fs);
+        let carried = rms(&run(&mut s, &p, 0.3));
+        assert_eq!(s.fret(), 2);
+        // 弱いハンマリングでも、鳴っていた振動が新しい弦長で続くので静かな弦を叩くよりずっと大きい
+        let mut q = GuitarString::new(4);
+        q.set_fret(0);
+        q.update(&p, 0.0, fs);
+        q.hammer(2, 0.0, fs);
+        let alone = rms(&run(&mut q, &p, 0.3));
+        assert!(carried > alone * 3.0, "{carried} vs {alone}");
+    }
+
+    #[test]
+    fn pull_off_plucks_the_lower_fret() {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(4);
+        s.set_fret(7);
+        s.update(&p, 0.0, fs);
+        s.set_fret(5);
+        s.update(&p, 0.0, fs);
+        s.pull_off(&p, 7, 0.8);
+        let pull = rms(&run(&mut s, &p, 0.5));
+        assert!(s.pick.is_none(), "the finger lets go");
+        let (_, pick) = hammer_vs_pick(0.8);
+        let db = 20.0 * (pull / pick).log10();
+        eprintln!("pull-off {db:.1} dB vs pick");
+        assert!((-20.0..-2.0).contains(&db), "{db} dB");
+    }
+
+    /// `from` から `to` へスライドし、ブロックごとの（弦を切っているフレット, 位置）を返す
+    fn slide(from: u8, to: u8, dur: f32) -> Vec<(u8, f32)> {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(4);
+        s.set_fret(from);
+        s.update(&p, 0.0, fs);
+        s.pluck(&p, 0.8, Stroke::Down);
+        s.slide_to(to, dur);
+        let mut out = vec![];
+        for _ in 0..(1.5 * dur * fs / 32.0) as usize {
+            run(&mut s, &p, 32.0 / fs);
+            out.push((s.fret(), s.pos));
+        }
+        assert!(s.slide.is_none() && s.fret() == to && s.pos == to as f32);
+        out
+    }
+
+    #[test]
+    fn slide_steps_through_every_fret() {
+        for (from, to) in [(2u8, 7u8), (9, 4)] {
+            let v = slide(from, to, 0.1);
+            let frets: Vec<u8> = v.iter().map(|x| x.0).collect();
+            // 1 フレットずつ、向きを変えずに進む
+            assert!(frets.windows(2).all(|w| w[1] as i32 - w[0] as i32 == (to as i32 - from as i32).signum() || w[0] == w[1]), "{frets:?}");
+            for f in from.min(to)..=from.max(to) {
+                assert!(frets.contains(&f), "fret {f} in {frets:?}");
+            }
+            // 音程は段になる: ほとんどのブロックで位置はフレットのすぐ近く
+            let near = v.iter().filter(|x| (x.1 - x.1.round()).abs() < 0.05).count();
+            assert!(near as f32 > 0.7 * v.len() as f32, "{near} of {}", v.len());
+        }
     }
 
     #[test]

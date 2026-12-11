@@ -63,6 +63,53 @@ impl Pluck {
     }
 }
 
+/// プリング（docs/DESIGN.md §7.4）: 離す指が弦を横に引っかけて弾く。
+/// いちばん強いときに引っかける深さ [m] と、ベロシティ 0 … 1 の幅 [dB]（ピックより狭い）
+const PULL_DISPLACEMENT: f32 = 1.0e-3;
+const PULL_RANGE_DB: f32 = 18.0;
+/// 指先の肉のばね [N/m]、接触幅 [m]、離れるのにかかる時間 [s]、深さに届くまでの時間 [s]
+const FINGER_STIFFNESS: f32 = 4e3;
+const FINGER_WIDTH: f32 = 0.008;
+const FINGER_RELEASE_TIME: f32 = 1.0e-3;
+const FINGER_PUSH_TIME: f32 = 3.0e-3;
+/// 押さえていた指の先は、フレットよりナット側のこの位置にある [m]
+pub const FINGER_BEHIND_FRET: f32 = 0.008;
+/// プリングで指が弦を引く向き（垂直から測った角度 [rad]。指板と平行に近い）
+pub const PULL_ANGLE: f32 = 1.2;
+
+/// ハンマリング（§7.4）: 12 フレットでの弦高 [m]（DESIGN §3 の既定値。弦が押し下げられる深さを決める）
+pub const ACTION_12: f32 = 1.8e-3;
+/// 指の速さ [m/s]（ベロシティ 0 … 1 で対数に）。遅く押すと弦の周期より長くかかるので、ほとんど鳴らない
+pub const HAMMER_SPEED_MIN: f32 = 0.05;
+pub const HAMMER_SPEED_MAX: f32 = 3.0;
+/// 端の動きのうち、弦の振動に移る割合（残りは指先の肉が吸う）。ハンマリングはピックより 6〜10 dB 弱いことに合わせた値
+pub const HAMMER_COUPLING: f32 = 0.35;
+/// 指先の肉がつぶれるあいだの時間 [s]（押し下げる時間にこれが足される）
+pub const HAMMER_FLESH_TIME: f32 = 1.0e-3;
+
+/// ハンマリングで弦が押し下げられる深さ [m]: `from` フレットで切られた弦の、`to` フレットの線の上での高さ。
+/// 弦は `from`（開放ならナット）から駒まで、駒で 12 フレットの弦高の 2 倍の高さまで直線に上がっていく
+pub fn hammer_depth(from: f32, to: f32) -> f32 {
+    2.0 * ACTION_12 * (1.0 - 2f32.powf(-(to - from).max(0.0) / 12.0))
+}
+
+impl Pluck {
+    /// プリング: 指先（駒から `x` [m]、長さ `length` の弦の上）が弦を引っかけて離す
+    pub fn finger(velocity: f32, x: f32, length: f32) -> Self {
+        let v = velocity.clamp(0.0, 1.0);
+        let height = PULL_DISPLACEMENT * 10f32.powf((v - 1.0) * PULL_RANGE_DB / 20.0);
+        Self {
+            height,
+            alpha: (x / length).clamp(0.005, 0.98),
+            edge: FINGER_WIDTH,
+            release_time: FINGER_RELEASE_TIME * (1.5 - 0.5 * v),
+            speed: height / FINGER_PUSH_TIME,
+            gap: GAP_RATIO * height,
+            stiffness: FINGER_STIFFNESS,
+        }
+    }
+}
+
 /// 左手が弦に軽く触れて止める（ミュート弦、デッドノート）ときの抵抗の合計（弦の特性インピーダンス √(Tμ) の倍数）
 const LEFT_MUTE_DAMPING: f32 = 8.0;
 /// 左手の指の腹のばね [N/m]（押さえずに触れているだけなので弱い）

@@ -102,6 +102,10 @@ pub struct VariableGuitarParams {
     pub dead_note_threshold: FloatParam,
     #[id = "release"]
     pub release: FloatParam,
+    #[id = "legato"]
+    pub legato: BoolParam,
+    #[id = "slidet"]
+    pub slide_time: FloatParam,
     #[id = "bend"]
     pub bend_range: FloatParam,
 
@@ -268,6 +272,8 @@ impl Default for VariableGuitarParams {
             mute_amount: lin_param("Mute Amount", 1.0, 0.0, 2.0, "×", 2),
             dead_note_threshold: lin_param("Dead Note Threshold", 0.08, 0.0, 0.3, "", 2),
             release: log_param("Release", 0.12, 0.02, 2.0, " s", 2),
+            legato: BoolParam::new("Auto Legato", true),
+            slide_time: log_param("Slide Time", 0.1, 0.02, 0.5, " s", 3),
             bend_range: lin_param("Bend Range", 2.0, 0.0, 12.0, " st", 0),
 
             amp_on: BoolParam::new("Amp", true),
@@ -378,6 +384,8 @@ impl VariableGuitarParams {
             mute_amount: self.mute_amount.value(),
             dead_note_threshold: self.dead_note_threshold.value(),
             release: self.release.value(),
+            legato: self.legato.value(),
+            slide_time: self.slide_time.value(),
             bend_range: self.bend_range.value(),
 
             amp_on: self.amp_on.value(),

@@ -7,6 +7,11 @@
 //! - ストロークの途中にある使わない弦は、左手が触れたまま弾かれる（ミュート弦）
 //! - ベロシティが Dead Note Threshold 以下のノートは、押さえずに触れたまま弾く（デッドノート）
 //! - Palm Mute（ノブか CC 20）で、手のひらを駒の近くに乗せる
+//!
+//! レガート（§7.4、Auto Legato）: 単音を押さえたまま次の単音が来て、同じ弦で届くなら、ピッキングせずに
+//! ±4 半音以内はハンマリング / プリング、±12 半音以内（どちらも押弦）はスライドにする。
+//! 未来は見ない: 前の音を離す前に次の音が来た（重なった）ことだけで決める。DAW で音を少し重ねればレガート、
+//! 重ねなければ今までどおりピッキングになる
 
 use crate::amp::Amp;
 use crate::body::Body;
@@ -46,6 +51,26 @@ const MUTED_STRING_VELOCITY: f32 = 0.7;
 const DEAD_NOTE_VELOCITY: f32 = 0.7;
 /// Palm Mute の CC 番号
 pub const PALM_MUTE_CC: u8 = 20;
+/// これ以内の音程はハンマリング / プリング、これ以内はスライドにする [半音]
+const LEGATO_SEMITONES: i32 = 4;
+const SLIDE_SEMITONES: i32 = 12;
+/// Let Ring がこれ以上なら、重なったノートは鳴らしたままにしたいとみなしてレガートにしない
+const LEGATO_MAX_LET_RING: f32 = 0.7;
+/// スライドの時間を決める基準の距離 [フレット]（Slide Time はこの距離にかかる時間）
+const SLIDE_REF_FRETS: f32 = 5.0;
+
+/// 弦の鳴らし方（§7.4）
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Articulation {
+    /// ピックで弾く
+    Pick,
+    /// ハンマリング（高いフレットを叩く）
+    Hammer,
+    /// プリング（指を離して弦を引っかける）
+    Pull,
+    /// 押さえたまま指を動かす
+    Slide,
+}
 
 #[derive(Clone, Copy)]
 struct Pending {
@@ -58,6 +83,7 @@ struct Pending {
     mute: Option<f32>,
     /// 手の具合（ピックの位置・角度・押弦の圧力。力はベロシティに掛けてある、§7.5）
     feel: Feel,
+    art: Articulation,
 }
 
 /// 弦を押さえている MIDI ノート
@@ -328,6 +354,21 @@ impl Engine {
         let window = (CHORD_WINDOW * self.fs) as u64;
         let joining = self.stroke.filter(|st| now <= st.start + window);
 
+        // レガート（§7.4）: 単音が押さえている単音に重なって来たら、同じ弦で弾かずに鳴らす
+        if joining.is_none() && self.patch.legato && self.patch.let_ring < LEGATO_MAX_LET_RING {
+            let single = match (n, forced.iter().flatten().count()) {
+                (1, 0) => Some((notes[0].0, notes[0].1, None)),
+                (0, 1) => (0..NUM_STRINGS).find_map(|s| forced[s].map(|v| (v.owner, v.velocity, Some(s)))),
+                _ => None,
+            };
+            if let Some((note, velocity, only)) = single {
+                if let Some((s, fret, art)) = self.legato_target(note, only) {
+                    self.start_legato(s, note, fret, velocity, art);
+                    return;
+                }
+            }
+        }
+
         // 運指
         let mut voices = forced;
         let mut used_form = false;
@@ -409,7 +450,8 @@ impl Engine {
             let feel = humanize::feel(self.patch.humanize, &st.moment, note, s, mute.is_none() && v.fret > 0);
             let velocity = (velocity * feel.force).min(1.0);
             self.held[s] = Some(Held { note, owner: v.owner });
-            self.pending[s] = Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute, feel });
+            self.pending[s] =
+                Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute, feel, art: Articulation::Pick });
         }
         // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる。弦の間隔も少し揺らす（§7.5）
         let (mut rank, mut offset) = (0, 0.0);
@@ -429,6 +471,42 @@ impl Engine {
             rank += 1;
         }
         self.stroke = Some(st);
+    }
+
+    /// レガートにできるなら（弦, フレット, 鳴らし方）。押さえている音がひとつだけで、その弦でまだ鳴っていて、
+    /// 同じ弦で新しい音が出せるとき。`only` は弦の指定（MIDI チャンネル）
+    fn legato_target(&self, note: u8, only: Option<usize>) -> Option<(usize, u8, Articulation)> {
+        let mut held = (0..NUM_STRINGS).filter(|&s| self.held[s].is_some());
+        let s = held.next()?;
+        if held.next().is_some() || only.is_some_and(|o| o != s) {
+            return None;
+        }
+        if self.pending[s].is_some() || !self.strings[s].is_sounding() {
+            return None;
+        }
+        let open = self.strings[s].open_note();
+        let old = self.held[s]?.note;
+        let fret = note.checked_sub(open).filter(|&f| f <= MAX_FRET)?;
+        let d = note as i32 - old as i32;
+        let art = match d.abs() {
+            0 => return None,
+            1..=LEGATO_SEMITONES if d > 0 => Articulation::Hammer,
+            1..=LEGATO_SEMITONES => Articulation::Pull,
+            _ if d.abs() <= SLIDE_SEMITONES && old > open && fret > 0 => Articulation::Slide,
+            _ => return None,
+        };
+        Some((s, fret, art))
+    }
+
+    /// ハンマリング / プリング / スライドを予約する。ストロークの振り子は進めない（右手は弾かない）
+    fn start_legato(&mut self, s: usize, note: u8, fret: u8, velocity: f32, art: Articulation) {
+        let now = self.clock;
+        self.fingering.reach(fret);
+        let moment = Moment::new(self.beat_at(now), self.tempo, now, self.fs);
+        let feel = humanize::feel(self.patch.humanize, &moment, note, s, fret > 0);
+        let velocity = (velocity * feel.force).min(1.0);
+        self.held[s] = Some(Held { note, owner: note });
+        self.pending[s] = Some(Pending { velocity, fret, stroke: Stroke::Down, at: now, mute: None, feel, art });
     }
 
     /// ストロークが通る弦のうち、鳴らさない弦を左手で触れたまま弾く（§7.7 の 1）。
@@ -453,7 +531,7 @@ impl Engine {
             let velocity = (velocity * feel.force).min(1.0);
             st.strings[s] = true;
             self.pending[s] =
-                Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand), feel });
+                Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand), feel, art: Articulation::Pick });
         }
     }
 
@@ -526,9 +604,31 @@ impl Engine {
             let len = BLOCK.min(left.len() - start);
 
             self.resolve();
+            let dt = len as f32 / self.fs;
             for s in 0..NUM_STRINGS {
                 let string = &mut self.strings[s];
+                string.advance(dt);
                 match self.pending[s] {
+                    Some(p) if p.at <= self.clock && p.art != Articulation::Pick => {
+                        self.pending[s] = None;
+                        self.last_pluck[s] = Some(self.clock);
+                        let from = string.fret();
+                        string.set_touch(TOUCH_LEFT, None);
+                        match p.art {
+                            Articulation::Hammer => string.hammer(p.fret, p.velocity, self.fs),
+                            Articulation::Pull => string.set_fret(p.fret),
+                            _ => {
+                                let frets = (p.fret as f32 - from as f32).abs();
+                                string.slide_to(p.fret, patch.slide_time * (frets / SLIDE_REF_FRETS).sqrt());
+                            }
+                        }
+                        self.press[s] = p.feel.press / 100.0;
+                        string.set_touch(TOUCH_PALM, palm);
+                        string.update(patch, bend + self.press[s], self.fs);
+                        if p.art == Articulation::Pull {
+                            string.pull_off(patch, from, p.velocity);
+                        }
+                    }
                     Some(p) if p.at <= self.clock => {
                         self.pending[s] = None;
                         self.last_pluck[s] = Some(self.clock);
@@ -829,6 +929,77 @@ mod tests {
         // Humanize 0 なら MIDI どおり
         let plain = repeated(&Patch { humanize: 0.0, ..p }, 4);
         assert!(plain.iter().all(|&(d, _, pos)| d == 0 && pos == 0.0), "{plain:?}");
+    }
+
+    /// `first` を弾いて 0.2 s 鳴らし、`overlap` なら押さえたまま、そうでなければ離してから `second` を送る。
+    /// 返り値は 2 つ目の鳴らし方と、その弦
+    fn second_note(p: &Patch, first: &[u8], second: u8, overlap: bool) -> Option<(Articulation, usize)> {
+        let mut e = Engine::new(48_000.0);
+        strike(&mut e, p, first, 0.8);
+        energy(&mut e, p, 0.2);
+        if !overlap {
+            for &n in first {
+                e.note_off(n);
+            }
+        }
+        e.note_on(second, 0.8);
+        e.patch = *p;
+        e.resolve();
+        (0..NUM_STRINGS).find_map(|s| e.pending[s].map(|q| (q.art, s)))
+    }
+
+    #[test]
+    fn overlapping_notes_become_legato() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        // A2（5 弦開放）→ B2: 重ねればハンマリング、離してからならピッキング
+        let (art, s) = second_note(&p, &[45], 47, true).unwrap();
+        assert_eq!((art, s), (Articulation::Hammer, 4));
+        assert_eq!(second_note(&p, &[45], 47, false).unwrap().0, Articulation::Pick);
+        // C3（5 弦 3 フレット）→ A2 はプリング、→ G3（7 半音）はスライド
+        assert_eq!(second_note(&p, &[48], 45, true).unwrap(), (Articulation::Pull, 4));
+        assert_eq!(second_note(&p, &[48], 55, true).unwrap(), (Articulation::Slide, 4));
+        // 開放弦からはスライドできない。和音に重ねても、遠すぎても、切っていてもピッキング
+        assert_eq!(second_note(&p, &[45], 52, true).unwrap().0, Articulation::Pick);
+        assert_eq!(second_note(&p, &[48], 64, true).unwrap().0, Articulation::Pick);
+        assert_eq!(second_note(&p, &[45, 52, 57], 59, true).unwrap().0, Articulation::Pick);
+        assert_eq!(second_note(&Patch { legato: false, ..p }, &[45], 47, true).unwrap().0, Articulation::Pick);
+        // Let Ring が大きければ、重ねたのは鳴らしたままにしたいから
+        assert_eq!(second_note(&Patch { let_ring: 0.8, ..p }, &[45], 47, true).unwrap().0, Articulation::Pick);
+    }
+
+    #[test]
+    fn legato_hands_the_string_to_the_new_note() {
+        let p = Patch { amp_on: false, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        strike(&mut e, &p, &[48], 0.8);
+        energy(&mut e, &p, 0.2);
+        e.note_on(50, 0.8);
+        energy(&mut e, &p, 0.05);
+        assert_eq!(e.held_frets()[4], Some(5));
+        // 前のノートを離しても弦は止まらず、新しいノートを離すと止まる
+        e.note_off(48);
+        assert_eq!(e.held_notes()[4], Some(50));
+        let ringing = energy(&mut e, &p, 0.2);
+        e.note_off(50);
+        energy(&mut e, &p, 0.3);
+        let stopped = energy(&mut e, &p, 0.2);
+        assert!(stopped < ringing * 0.01, "{stopped} vs {ringing}");
+    }
+
+    #[test]
+    fn slide_glides_to_the_new_fret() {
+        let p = Patch { amp_on: false, slide_time: 0.1, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        strike(&mut e, &p, &[48], 0.8);
+        energy(&mut e, &p, 0.2);
+        e.note_on(55, 0.8);
+        // 途中では間のフレット、終われば 10 フレット（スライドの時間は距離の平方根に比例）
+        energy(&mut e, &p, 0.05);
+        let mid = e.strings[4].fret();
+        assert!((4..10).contains(&mid), "{mid}");
+        energy(&mut e, &p, 0.15);
+        assert_eq!(e.strings[4].fret(), 10);
+        assert!(e.strings[4].is_sounding());
     }
 
     #[test]

@@ -66,6 +66,12 @@ impl Fingering {
             }
         }
         let (_, s, fret) = best?;
+        self.reach(fret);
+        Some((s, fret))
+    }
+
+    /// `fret` を押さえる（届かなければ手を動かす。開放弦なら動かさない）
+    pub fn reach(&mut self, fret: u8) {
         if fret > 0 {
             let f = fret as f32;
             if f < self.hand {
@@ -74,7 +80,6 @@ impl Fingering {
                 self.hand = f - HAND_SPAN;
             }
         }
-        Some((s, fret))
     }
 
     /// 人差し指のフレット

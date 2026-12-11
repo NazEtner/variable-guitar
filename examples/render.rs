@@ -4,6 +4,7 @@
 //! cargo run --release --example render -- <出力.wav> demo [名前=値 ...]
 //! cargo run --release --example render -- <出力.wav> rock [名前=値 ...]   （パワーコードとミュートのリフ、132 BPM）
 //! cargo run --release --example render -- <出力.wav> repeat [名前=値 ...]   （同じ音の連打）
+//! cargo run --release --example render -- <出力.wav> legato [名前=値 ...]   （ハンマリング・プリング・スライド。重ねないで弾いた同じフレーズと交互）
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
 //! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
@@ -235,6 +236,47 @@ fn repeat() -> (Vec<Ev>, f32) {
     (ev, t * spb)
 }
 
+/// 単音のフレーズ: `notes` を `step` 拍ずつ。`legato` なら次の音に少し重ねる（ハンマリング / プリング / スライドになる）。
+/// 最後の音は `last` 拍伸ばす。返り値は次の開始位置
+fn line(ev: &mut Vec<Ev>, t: f32, notes: &[u8], step: f32, legato: bool, last: f32) -> f32 {
+    let mut t = t;
+    for (i, &n) in notes.iter().enumerate() {
+        let len = if i + 1 == notes.len() {
+            last
+        } else if legato {
+            step + 0.1
+        } else {
+            step * 0.9
+        };
+        ev.push((t, len, n, 0.75));
+        t += step;
+    }
+    t + last - step
+}
+
+/// レガート（§7.4）: 同じフレーズを、重ねて（レガート）→ 重ねずに（ピッキング）の順で鳴らす
+fn legato() -> (Vec<Ev>, f32) {
+    let phrases: [(&[u8], f32, f32); 4] = [
+        // A3 と C4 のトリル（ハンマリングとプリング）
+        (&[57, 60, 57, 60, 57, 60, 57], 0.25, 2.0),
+        // E マイナー・ペンタトニックの下降（プリング、弦をまたぐところはピッキング）
+        (&[67, 64, 62, 64, 62, 59, 57, 55, 52], 0.25, 2.0),
+        // スライド: E3 → A3 → E3、A3 → E4（7 半音）
+        (&[52, 57, 52], 1.0, 1.0),
+        (&[57, 64], 1.0, 2.0),
+    ];
+    let mut ev: Vec<Ev> = vec![];
+    let mut t = 0.0;
+    for (notes, step, last) in phrases {
+        for legato in [true, false] {
+            t = line(&mut ev, t, notes, step, legato, last) + 1.0;
+        }
+    }
+    let spb = 60.0 / BPM;
+    let ev = ev.into_iter().map(|(s, l, n, v)| (s * spb, l * spb, n, v)).collect();
+    (ev, t * spb)
+}
+
 fn main() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
@@ -244,7 +286,7 @@ fn main() {
     }
 
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: render <out.wav> demo | rock | repeat | note <note> <velocity> [seconds]  [name=value ...]";
+    let usage = "usage: render <out.wav> demo | rock | repeat | legato | note <note> <velocity> [seconds]  [name=value ...]";
     if a.len() < 3 {
         eprintln!("{usage}");
         std::process::exit(1);
@@ -252,6 +294,10 @@ fn main() {
     let (events, secs, rest, bpm) = match a[2].as_str() {
         "demo" => {
             let (e, s) = demo();
+            (e, s, 3, BPM)
+        }
+        "legato" => {
+            let (e, s) = legato();
             (e, s, 3, BPM)
         }
         "repeat" => {
@@ -325,6 +371,8 @@ fn main() {
             "mute_amount" => p.mute_amount = v,
             "dead_note_threshold" => p.dead_note_threshold = v,
             "release" => p.release = v,
+            "legato" => p.legato = v != 0.0,
+            "slide_time" => p.slide_time = v,
             "amp" => p.amp_on = v != 0.0,
             "drive" => p.drive = v,
             "preamp_stages" => p.preamp_stages = v as usize,

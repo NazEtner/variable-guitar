@@ -3,7 +3,7 @@
 弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
 設計は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 今できること（DESIGN §10 の 1〜3 と 4 の一部）
+## 今できること（DESIGN §10 の 1〜4・6 と 7 の一部）
 
 - 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
 - 張力変調（強く弾いた直後に音程が少し高く、減衰とともに落ちる。Tension Mod で 0〜4 倍）
@@ -15,6 +15,8 @@
   エコノミーピッキング、MIDI チャンネル = 弦番号の指定
 - ミュートの指（弦に触れた点の抵抗とばねを陰的に解く）: ストロークの途中の使わない弦はミュート弦、
   弱いノート（Dead Note Threshold 以下）はデッドノート。Palm Mute（ノブか CC 20）で手のひらを駒の近くに乗せる
+- レガート（Auto Legato）: 単音に重ねて次の単音が来たら、同じ弦で ±4 半音以内はハンマリング / プリング、
+  ±12 半音以内（押弦どうし）はスライド（フレットごとに段になって動く。Slide Time）。重ねなければ今までどおりピッキング
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
@@ -37,6 +39,7 @@ cargo run --release --example render -- renders/full.wav demo shape_fidelity=1  
 cargo run --release --example render -- renders/palm.wav note 40 0.8 3 palm_mute=0.5   # パームミュート
 cargo run --release --example render -- renders/rock.wav rock drive=0.6 stack_type=1   # パワーコードとミュートのリフ
 cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
+cargo run --release --example render -- renders/legato.wav legato   # ハンマリング・プリング・スライド（ピッキングと交互）
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release
