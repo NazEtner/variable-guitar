@@ -80,6 +80,8 @@ pub struct VariableGuitarParams {
     // --- 演奏 ---
     #[id = "strum"]
     pub strum_spread: FloatParam,
+    #[id = "sloppy"]
+    pub strum_sloppiness: FloatParam,
     #[id = "human"]
     pub humanize: FloatParam,
     #[id = "posp"]
@@ -275,6 +277,7 @@ impl Default for VariableGuitarParams {
             cable: log_param("Cable Capacitance", 500.0, 50.0, 22_000.0, " pF", 0),
 
             strum_spread: lin_param("Strum Spread", 1.0, 0.0, 3.0, "×", 2),
+            strum_sloppiness: lin_param("Strum Sloppiness", 0.3, 0.0, 1.0, "", 2),
             humanize: lin_param("Humanize", 1.0, 0.0, 3.0, "×", 2),
             position_preference: lin_param("Position Preference", 0.0, 0.0, 1.0, "", 2),
             let_ring: lin_param("Let Ring", 0.3, 0.0, 1.0, "", 2),
@@ -394,6 +397,7 @@ impl VariableGuitarParams {
             cable_capacitance: self.cable.value() * 1e-12,
 
             strum_spread: self.strum_spread.value(),
+            strum_sloppiness: self.strum_sloppiness.value(),
             humanize: self.humanize.value(),
             position_preference: self.position_preference.value(),
             let_ring: self.let_ring.value(),

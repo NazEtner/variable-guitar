@@ -490,6 +490,7 @@ fn main() {
             "inductance" => p.inductance = v,
             "cable_capacitance" => p.cable_capacitance = v,
             "strum_spread" => p.strum_spread = v,
+            "strum_sloppiness" => p.strum_sloppiness = v,
             "humanize" => p.humanize = v,
             "position_preference" => p.position_preference = v,
             "let_ring" => p.let_ring = v,

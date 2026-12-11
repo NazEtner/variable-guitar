@@ -74,6 +74,8 @@ pub struct Patch {
     // --- 演奏（§7 の一部）---
     /// ストロークの広がり（1 = 実物程度）
     pub strum_spread: f32,
+    /// ストロークの雑さ（0 … 1、§7.7）: 範囲の外の弦に引っかかる確率と、コードを替えるときに指が着くまでの時間
+    pub strum_sloppiness: f32,
     /// 揺らぎ全体の倍率（0 = MIDI どおり、1 = 既定、3 = 3 倍。DESIGN §7.5）
     pub humanize: f32,
     /// 0 = ローポジション、1 = ハイポジション
@@ -216,6 +218,7 @@ impl Default for Patch {
             cable_capacitance: 500e-12,
 
             strum_spread: 1.0,
+            strum_sloppiness: 0.3,
             humanize: 1.0,
             position_preference: 0.0,
             let_ring: 0.3,

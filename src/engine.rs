@@ -77,6 +77,23 @@ const GHOST_GRACE: f32 = 0.003;
 const GHOST_LATE: f64 = 0.1;
 /// アップのゴーストストロークが当たる弦の数（高い弦から）
 const GHOST_UP_STRINGS: usize = 4;
+/// Strum Sloppiness = 1・ベロシティ 0.6 で、範囲の外の弦に引っかかる確率（入り口の側）。確率は Sloppiness × これ × (0.4 + ベロシティ)
+const CATCH_CHANCE: f32 = 0.5;
+const CATCH_VELOCITY_OFFSET: f32 = 0.4;
+/// ストロークの抜ける側（振り切る側）は引っかかりにくい
+const CATCH_EXIT: f32 = 0.7;
+/// 引っかかった弦は和音の平均のベロシティのこの倍で当たる（かするだけ。Mute Amount = 1）
+const CATCH_VELOCITY: f32 = 0.5;
+/// コードを替えるときに指が着くまでの時間（Strum Sloppiness = 1）: 基本 [s] + 手の移動 1 フレットあたり [s]、上限 [s]
+const TRAVEL_BASE: f32 = 0.06;
+const TRAVEL_PER_FRET: f32 = 0.02;
+const TRAVEL_MAX: f32 = 0.2;
+/// 指が着く時間の弦ごとのばらつき（Humanize = 1、±割合）
+const TRAVEL_JITTER: f32 = 0.2;
+/// 指が着くこの時間前から、指が弦に触れている [s]
+const LAND_TOUCH: f32 = 0.015;
+/// 着いた指がフレットに押し付ける速さ（ハンマリングのベロシティ）
+const LAND_VELOCITY: f32 = 0.4;
 /// Auto Palm Mute で刻みとみなすストローク: 最低弦がこの弦（0 = 1 弦）以下の番号で、弾く弦の範囲がこの本数以内
 /// （6〜4 弦が最低弦の単音・パワーコード）
 const CHUG_LOWEST_STRING: usize = 3;
@@ -124,6 +141,18 @@ struct Pending {
     /// 手の具合（ピックの位置・角度・押弦の圧力。力はベロシティに掛けてある、§7.5）
     feel: Feel,
     art: Articulation,
+    /// コードを替えたばかりで、弾く時刻にはまだ指が着いていない（§7.7 の 4）。値は指が着く時刻 [サンプル]
+    land: Option<u64>,
+}
+
+/// 開放のまま弾かれた弦に、あとから着く指（§7.7 の 4）
+#[derive(Clone, Copy, Debug)]
+struct Landing {
+    fret: u8,
+    /// 指が着く時刻 [サンプル]
+    at: u64,
+    /// 着いてから上乗せする押弦の圧力 [半音]
+    press: f32,
 }
 
 /// 弦を押さえている MIDI ノート
@@ -224,6 +253,12 @@ pub struct Engine {
     palm_manual: bool,
     /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
     press: [f32; NUM_STRINGS],
+    /// 開放のまま弾かれて、これから指が着く弦（§7.7 の 4）
+    landing: [Option<Landing>; NUM_STRINGS],
+    /// 直前の 2 本以上のストロークで押さえたフレット（コードを替えるときに、どの指が動くかを決める）
+    last_shape: Option<[Option<u8>; NUM_STRINGS]>,
+    /// 押さえていた弦をすべて離した時刻（次のストロークで忘れる）
+    released_at: Option<u64>,
     /// 指を緩めたばかりで、次のブロックの頭で浮き上がらせる弦（値は押さえていたフレット、§7.7 の 3）
     lifting: [Option<u8>; NUM_STRINGS],
     /// CC 1 で受け取ったビブラートの深さ（0 … 1）
@@ -274,6 +309,9 @@ impl Engine {
             palm_manual: false,
             press: [0.0; NUM_STRINGS],
             lifting: [None; NUM_STRINGS],
+            landing: [None; NUM_STRINGS],
+            last_shape: None,
+            released_at: None,
             mod_wheel: 0.0,
             vibrato: Vibrato::default(),
             body: Body::new(),
@@ -444,12 +482,15 @@ impl Engine {
         }
         if self.held.iter().all(Option::is_none) {
             self.auto_palm.release(self.clock);
+            self.released_at.get_or_insert(self.clock);
         }
     }
 
     /// 弦を止める（§7.7 の 3）。押さえていた弦は指を緩めてその位置に触れたまま、開放弦は手の位置の指を乗せる。
     /// Release Touch が 0 なら触れずに、決まった速さで減衰させるだけ
     fn stop_string(&mut self, s: usize) {
+        // まだ指が着いていなければ、着かないまま止める
+        self.landing[s] = None;
         let amount = self.patch.release_touch;
         let string = &mut self.strings[s];
         if amount <= 0.0 {
@@ -529,6 +570,9 @@ impl Engine {
         self.palm_manual = false;
         self.press = [0.0; NUM_STRINGS];
         self.lifting = [None; NUM_STRINGS];
+        self.landing = [None; NUM_STRINGS];
+        self.last_shape = None;
+        self.released_at = None;
         self.mod_wheel = 0.0;
         self.vibrato.reset();
     }
@@ -603,7 +647,8 @@ impl Engine {
             }
         }
 
-        // 運指
+        // 運指。コードを替えるときの指の動きを見るため、動かす前の手の位置を覚えておく
+        let old_hand = self.fingering.hand();
         let mut voices = forced;
         let mut used_form = false;
         if joining.is_none() && !any_forced && n >= CHORD_MIN_NOTES {
@@ -661,6 +706,9 @@ impl Engine {
                 let start = self.shifted(now, humanize::stroke_delay(amount, &moment, self.lookahead()));
                 let mut st = StrokeState { start, dir, step, strings: [false; NUM_STRINGS], moment };
                 self.add_muted_strings(&voices, mean, &mut st);
+                if count >= 2 {
+                    self.add_caught_strings(&voices, mean, &mut st);
+                }
                 self.remember_chord(&voices, beat, mean);
                 st
             }
@@ -687,7 +735,7 @@ impl Engine {
             let velocity = (velocity * feel.force).min(1.0);
             self.held[s] = Some(Held { note, owner: v.owner });
             self.pending[s] =
-                Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute, feel, art: Articulation::Pick });
+                Some(Pending { velocity, fret: v.fret, stroke: st.dir, at: now, mute, feel, art: Articulation::Pick, land: None });
         }
         // ダウンは低い弦（6 弦）から、アップは高い弦（1 弦）から順に遅らせる。弦の間隔も少し揺らす（§7.5）
         let (mut rank, mut offset) = (0, 0.0);
@@ -706,7 +754,81 @@ impl Engine {
             }
             rank += 1;
         }
+        if joining.is_none() {
+            self.late_fingers(&voices, count, old_hand, now, &st);
+        }
         self.stroke = Some(st);
+    }
+
+    /// コードを替えたばかりで、まだ指が着いていない弦を決める（§7.7 の 4）。
+    /// 前の和音と同じ弦・同じフレットでない押弦は、前の和音を離した時刻から移動の時間かかって着く。
+    /// ピックが当たるのがそれより早ければ、開放のまま弾かれ、あとから指がハンマリングで押さえる
+    fn late_fingers(&mut self, voices: &[Option<Voice>; NUM_STRINGS], count: usize, old_hand: f32, now: u64, st: &StrokeState) {
+        let shape: [Option<u8>; NUM_STRINGS] = std::array::from_fn(|s| voices[s].map(|v| v.fret));
+        let prev = std::mem::replace(&mut self.last_shape, (count >= 2).then_some(shape));
+        let leave = self.released_at.take().unwrap_or(now);
+        let sloppiness = self.patch.strum_sloppiness;
+        let Some(prev) = prev.filter(|_| count >= 2 && sloppiness > 0.0) else { return };
+        let moved = (self.fingering.hand() - old_hand).abs();
+        let travel = sloppiness * (TRAVEL_BASE + TRAVEL_PER_FRET * moved);
+        let key = (st.moment.key ^ (st.moment.key >> 32)) as u32;
+        for s in 0..NUM_STRINGS {
+            let Some(p) = &mut self.pending[s] else { continue };
+            if voices[s].is_none() || p.mute.is_some() || p.fret == 0 || prev[s] == Some(p.fret) {
+                continue;
+            }
+            let jitter = 1.0 + self.patch.humanize * TRAVEL_JITTER * hash_bipolar(0x1a4d ^ s as u32, key);
+            let t = (travel * jitter.max(0.0)).min(TRAVEL_MAX);
+            let land = leave + (t * self.fs) as u64;
+            if land > p.at {
+                p.land = Some(land);
+            }
+        }
+    }
+
+    /// ストロークの雑さで、和音の範囲のすぐ外の弦にピックが引っかかる（§7.7 の 1、Strum Sloppiness）。
+    /// 引っかかった弦は左手が触れていて、ミュート弦になる
+    fn add_caught_strings(&mut self, voices: &[Option<Voice>; NUM_STRINGS], mean: f32, st: &mut StrokeState) {
+        let sloppiness = self.patch.strum_sloppiness;
+        let amount = self.patch.mute_amount;
+        if sloppiness <= 0.0 || amount <= 0.0 {
+            return;
+        }
+        let (Some(low), Some(high)) =
+            ((0..NUM_STRINGS).rev().find(|&s| voices[s].is_some()), (0..NUM_STRINGS).find(|&s| voices[s].is_some()))
+        else {
+            return;
+        };
+        let key = (st.moment.key ^ (st.moment.key >> 32)) as u32;
+        let chance = sloppiness * CATCH_CHANCE * (CATCH_VELOCITY_OFFSET + mean);
+        let hand = self.fingering.hand();
+        // 低い側（番号の大きい弦）と高い側。ダウンは低い側から入り、アップは高い側から入る
+        let sides = [(low + 1, st.dir == Stroke::Down, 0x5107u32), (high.wrapping_sub(1), st.dir == Stroke::Up, 0x5108)];
+        for (s, entry, seed) in sides {
+            if s >= NUM_STRINGS || self.held[s].is_some() || self.pending[s].is_some() {
+                continue;
+            }
+            let p = chance * if entry { 1.0 } else { CATCH_EXIT };
+            if 0.5 * (1.0 + hash_bipolar(seed, key)) >= p {
+                continue;
+            }
+            let mut velocity = mean * CATCH_VELOCITY * amount;
+            if st.dir == Stroke::Up {
+                velocity *= stroke::UP_VELOCITY;
+            }
+            let feel = humanize::feel(self.patch.humanize, &st.moment, self.strings[s].open_note(), s, false);
+            st.strings[s] = true;
+            self.pending[s] = Some(Pending {
+                velocity: (velocity * feel.force).min(1.0),
+                fret: 0,
+                stroke: st.dir,
+                at: st.start,
+                mute: Some(hand),
+                feel,
+                art: Articulation::Pick,
+                land: None,
+            });
+        }
     }
 
     /// レガートにできるなら（弦, フレット, 鳴らし方）。押さえている音がひとつだけで、その弦でまだ鳴っていて、
@@ -751,7 +873,7 @@ impl Engine {
         let feel = humanize::feel(self.patch.humanize, &moment, note, s, fret > 0);
         let velocity = (velocity * feel.force).min(1.0);
         self.held[s] = Some(Held { note, owner: note });
-        self.pending[s] = Some(Pending { velocity, fret, stroke: Stroke::Down, at: now, mute: None, feel, art });
+        self.pending[s] = Some(Pending { velocity, fret, stroke: Stroke::Down, at: now, mute: None, feel, art, land: None });
     }
 
     /// ストロークが通る弦のうち、鳴らさない弦を左手で触れたまま弾く（§7.7 の 1）。
@@ -776,7 +898,7 @@ impl Engine {
             let velocity = (velocity * feel.force).min(1.0);
             st.strings[s] = true;
             self.pending[s] =
-                Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand), feel, art: Articulation::Pick });
+                Some(Pending { velocity, fret: 0, stroke: st.dir, at: st.start, mute: Some(hand), feel, art: Articulation::Pick, land: None });
         }
     }
 
@@ -897,6 +1019,7 @@ impl Engine {
                 mute: Some(hand),
                 feel,
                 art: Articulation::Pick,
+                land: None,
             });
         }
     }
@@ -976,6 +1099,7 @@ impl Engine {
                     Some(p) if p.at <= self.clock && p.art != Articulation::Pick => {
                         self.pending[s] = None;
                         self.lifting[s] = None;
+                        self.landing[s] = None;
                         self.last_pluck[s] = Some(self.clock);
                         let from = string.fret();
                         string.set_touch(TOUCH_LEFT, None);
@@ -998,18 +1122,28 @@ impl Engine {
                         self.pending[s] = None;
                         self.lifting[s] = None;
                         self.last_pluck[s] = Some(self.clock);
-                        match p.mute {
-                            Some(at) => {
+                        self.landing[s] = None;
+                        // 押弦の圧力は、押さえているあいだ張力を上げたまま（§7.5）
+                        self.press[s] = p.feel.press / 100.0;
+                        match (p.mute, p.land) {
+                            (Some(at), _) => {
                                 string.set_fret(0);
                                 string.set_touch(TOUCH_LEFT, Some(Touch::left_hand(patch.scale, at)));
                             }
-                            None => {
+                            // 指がまだ着いていない: 開放のまま弾き、着いたら押さえる（§7.7 の 4）
+                            (None, Some(land)) if land > self.clock => {
+                                string.set_fret(0);
+                                let near = self.clock + (LAND_TOUCH * self.fs) as u64 >= land;
+                                let touch = near.then(|| Touch::left_hand(patch.scale, p.fret as f32));
+                                string.set_touch(TOUCH_LEFT, touch);
+                                self.landing[s] = Some(Landing { fret: p.fret, at: land, press: self.press[s] });
+                                self.press[s] = 0.0;
+                            }
+                            (None, _) => {
                                 string.set_fret(p.fret);
                                 string.set_touch(TOUCH_LEFT, None);
                             }
                         }
-                        // 押弦の圧力は、押さえているあいだ張力を上げたまま（§7.5）
-                        self.press[s] = p.feel.press / 100.0;
                         string.set_touch(TOUCH_PALM, palm);
                         string.update(patch, bend + self.press[s], self.fs);
                         // ピックの位置と角度の揺らぎ
@@ -1019,6 +1153,17 @@ impl Engine {
                         string.pluck(&hand, p.velocity, p.stroke);
                     }
                     _ => {
+                        // 開放のまま弾かれた弦に指が近づき、触れて、着いたらハンマリングで押さえる（§7.7 の 4）
+                        if let Some(l) = self.landing[s] {
+                            if self.clock >= l.at {
+                                self.landing[s] = None;
+                                string.set_touch(TOUCH_LEFT, None);
+                                string.hammer(l.fret, LAND_VELOCITY, self.fs);
+                                self.press[s] = l.press;
+                            } else if self.clock + (LAND_TOUCH * self.fs) as u64 >= l.at {
+                                string.set_touch(TOUCH_LEFT, Some(Touch::left_hand(patch.scale, l.fret as f32)));
+                            }
+                        }
                         string.set_touch(TOUCH_PALM, palm);
                         string.update(patch, bend + self.press[s], self.fs);
                         if let Some(from) = self.lifting[s].take() {
@@ -1496,6 +1641,104 @@ mod tests {
             .filter(|&s| frets[s].is_some())
             .map(|s| e.last_pluck[s].map_or(-1.0, |c| c as f64 / spb))
             .collect()
+    }
+
+    /// A5（5・4・3 弦）を拍の位置を変えて `n` 回弾き、範囲の外の 6 弦と 2 弦に引っかかった回数
+    fn caught(p: &Patch, n: usize) -> (usize, usize) {
+        let mut e = Engine::new(48_000.0);
+        let (mut low, mut high) = (0, 0);
+        for i in 0..n {
+            e.set_transport(120.0, Some(i as f64 * 0.5));
+            let out = strike(&mut e, p, &[45, 52, 57], 0.8);
+            low += out[5].is_some() as usize;
+            high += out[1].is_some() as usize;
+            energy(&mut e, p, 0.2);
+            for n in [45, 52, 57] {
+                e.note_off(n);
+            }
+            energy(&mut e, p, 0.05);
+        }
+        (low, high)
+    }
+
+    #[test]
+    fn sloppy_strums_catch_neighbouring_strings() {
+        let p = Patch { amp_on: false, humanize: 0.0, strum_sloppiness: 1.0, ..Patch::default() };
+        let (low, high) = caught(&p, 32);
+        // 1 で入り口の側（ダウンの低い側）は約 6 割、抜ける側は約 4 割
+        assert!(low > 4 && high > 4 && low < 32 && high < 32, "{low} {high}");
+        assert_eq!(caught(&Patch { strum_sloppiness: 0.0, ..p }, 32), (0, 0));
+        // 同じ位置で弾けば同じ
+        assert_eq!(caught(&p, 32), (low, high));
+    }
+
+    /// G を弾いて離し、`gap` 秒後に C を弾く。C の弦ごとに（指が着くまでの時間 [サンプル]、押さえるフレット）と、
+    /// 0.3 s 後の弦ごとのフレット
+    fn chord_change(p: &Patch, gap: f32) -> ([Option<(u64, u8)>; NUM_STRINGS], [u8; NUM_STRINGS]) {
+        let mut e = Engine::new(48_000.0);
+        let g = [43, 47, 50, 55, 59, 67];
+        strike(&mut e, p, &g, 0.8);
+        energy(&mut e, p, 0.3);
+        for n in g {
+            e.note_off(n);
+        }
+        if gap > 0.0 {
+            energy(&mut e, p, gap);
+        }
+        for n in [48, 52, 55, 60, 64] {
+            e.note_on(n, 0.8);
+        }
+        e.patch = *p;
+        e.resolve();
+        let late = std::array::from_fn(|s| e.pending[s].and_then(|q| q.land.map(|l| (l - q.at, q.fret))));
+        energy(&mut e, p, 0.3);
+        (late, std::array::from_fn(|s| e.strings[s].fret()))
+    }
+
+    #[test]
+    fn changing_chords_quickly_leaves_fingers_late() {
+        let p = Patch { amp_on: false, humanize: 0.0, strum_sloppiness: 1.0, ..Patch::default() };
+        let (late, frets) = chord_change(&p, 0.0);
+        // G → C で動く指（5 弦 3 フレット、4 弦 2 フレット、2 弦 1 フレット）のうち、低い弦ほど遅れる
+        assert!(late[4].is_some() && late[3].is_some(), "{late:?}");
+        assert!(late[4].unwrap().0 > late[3].unwrap().0, "{late:?}");
+        // 同じ弦・同じフレットのまま（3 弦開放、1 弦は弾かない）の弦は遅れない
+        assert!(late[2].is_none() && late[0].is_none(), "{late:?}");
+        // 指はあとから着いて、押さえた音になる
+        for s in 0..NUM_STRINGS {
+            if let Some((_, fret)) = late[s] {
+                assert_eq!(frets[s], fret, "string {s}");
+            }
+        }
+        // 離してから間が空けば、指はもう着いている
+        assert!(chord_change(&p, 0.3).0.iter().all(Option::is_none));
+        // Sloppiness 0 なら起こらない
+        assert!(chord_change(&Patch { strum_sloppiness: 0.0, ..p }, 0.0).0.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn late_finger_rings_open_before_it_lands() {
+        // 開放のまま弾かれた弦は、指が着くまで開放の音程で鳴る（遅れた指のある C と、Sloppiness 0 の C の出だしは違う）
+        let run = |sloppiness: f32| {
+            let p = Patch { amp_on: false, hum: 0.0, humanize: 0.0, strum_sloppiness: sloppiness, ..Patch::default() };
+            let mut e = Engine::new(48_000.0);
+            strike(&mut e, &p, &[43, 47, 50, 55, 59, 67], 0.8);
+            energy(&mut e, &p, 0.3);
+            for n in [43, 47, 50, 55, 59, 67] {
+                e.note_off(n);
+            }
+            for n in [48, 52, 55, 60, 64] {
+                e.note_on(n, 0.8);
+            }
+            let (mut l, mut r) = (vec![0.0; 9_600], vec![0.0; 9_600]);
+            e.render(&p, &mut l, &mut r);
+            l
+        };
+        let (a, b) = (run(1.0), run(0.0));
+        let diff: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
+        let total: f32 = b.iter().map(|x| x * x).sum();
+        assert!(diff / total > 0.05, "{}", diff / total);
+        assert!(a.iter().all(|x| x.is_finite()));
     }
 
     /// 先読みのある Patch を渡してから（イベントの期限は直前の render の値で決まる）、120 BPM で拍 0 から再生する
