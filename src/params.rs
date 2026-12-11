@@ -114,6 +114,8 @@ pub struct VariableGuitarParams {
     pub slide_time: FloatParam,
     #[id = "bend"]
     pub bend_range: FloatParam,
+    #[id = "lookahead"]
+    pub lookahead: FloatParam,
     #[id = "autovib"]
     pub auto_vibrato: FloatParam,
     #[id = "vibdepth"]
@@ -290,6 +292,7 @@ impl Default for VariableGuitarParams {
             legato: BoolParam::new("Auto Legato", true),
             slide_time: log_param("Slide Time", 0.1, 0.02, 0.5, " s", 3),
             bend_range: lin_param("Bend Range", 2.0, 0.0, 12.0, " st", 0),
+            lookahead: lin_param("Humanize Lookahead", 0.0, 0.0, 30.0, " ms", 1),
             auto_vibrato: lin_param("Auto Vibrato", 0.3, 0.0, 1.0, "", 2),
             vibrato_depth: lin_param("Vibrato Depth", 0.5, 0.0, 2.0, " st", 2),
             vibrato_rate: lin_param("Vibrato Rate", 5.5, 2.0, 10.0, " Hz", 1),
@@ -408,6 +411,7 @@ impl VariableGuitarParams {
             legato: self.legato.value(),
             slide_time: self.slide_time.value(),
             bend_range: self.bend_range.value(),
+            lookahead: self.lookahead.value() * 1e-3,
             auto_vibrato: self.auto_vibrato.value(),
             vibrato_depth: self.vibrato_depth.value(),
             vibrato_rate: self.vibrato_rate.value(),

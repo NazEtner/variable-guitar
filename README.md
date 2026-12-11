@@ -27,6 +27,9 @@
 - ビブラート: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす（手は 1 つなので押さえた弦すべてで同じ位相）。
   長く伸ばした単音・2 音には Auto Vibrato が 0.35 s 遅れてかかり、Mod Wheel（CC 1）なら和音にもすぐかかる。開放弦は揺れない。
   Vibrato Depth（深さ 1 での上がり幅）・Vibrato Rate、Humanize で速さが漂い深さが 1 音ごとに少し違う
+- 先読み（Humanize Lookahead、0〜30 ms。既定 0）: その分音を遅らせてホストに報告し、先のイベントを見て弾く。
+  ストロークのタイミングの揺らぎが遅れる向きだけから拍をはさむようになり、キーボードでばらけて届いた和音（30 ms まで）をひとつのコードフォームにまとめ、
+  ゴーストストロークを格子の時刻に遅れずに入れる。0 ならこれまでとビット単位で同じ
 - ピッチベンド
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
@@ -52,6 +55,7 @@ cargo run --release --example render -- renders/chug.wav chug   # CC なしの�
 cargo run --release --example render -- renders/repeat.wav repeat string=5   # 同じ音の連打
 cargo run --release --example render -- renders/legato.wav legato   # ハンマリング・プリング・スライド（ピッキングと交互）
 cargo run --release --example render -- renders/strum.wav strum ghost_strokes=1   # 8 分のパターン（前半は短く切ってゴーストストローク、後半は伸ばす）
+cargo run --release --example render -- renders/rush.wav demo lookahead=0.01   # 先読み 10 ms（頭を切って遅延を補償する）
 cargo run --release --example render -- renders/vibrato.wav vibrato   # 長い音の Auto Vibrato、開放弦、Mod Wheel で揺らす和音
 
 # プラグイン（target/bundled に CLAP / VST3）

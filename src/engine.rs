@@ -17,6 +17,10 @@
 //! 1 拍以内の振り子の格子に次の音が来なければ、Ghost Strokes の確率で、その和音の弦を左手で触れたまま弱く弾く（チャカ）。
 //! 未来は見ないので、格子を過ぎてから決める（3 ms 遅れる）。ホストが止まっているときは出さない
 //!
+//! 先読み（§7.6、Humanize Lookahead）: 0 より大きければ MIDI のイベントを L だけ遅らせて処理し（遅延はホストに報告する）、
+//! L 先までのイベントを見て、ストロークを拍より前に突っ込ませ、ばらけて届いた和音をまとめ、ゴーストストロークを待たずに決める。
+//! 0 なら届いたイベントをすぐ処理する
+//!
 //! ビブラート（§7.5）: 押さえた弦の張力を上げ下げして、音程を上にだけ揺らす。長く伸ばした単音とダブルストップには
 //! Auto Vibrato が遅れてかかり、Mod Wheel（CC 1）なら和音も含めてすぐかかる
 
@@ -36,6 +40,7 @@ use crate::pickup::{Hum, Rlc};
 use crate::string::{GuitarString, TOUCH_LEFT, TOUCH_PALM};
 use crate::util::filters::DcBlocker;
 use crate::util::rng::hash_bipolar;
+use std::collections::VecDeque;
 
 /// 係数を計算し直す単位 [サンプル]（DESIGN §1: 32 サンプルごと）
 pub const BLOCK: usize = 32;
@@ -76,6 +81,12 @@ const GHOST_UP_STRINGS: usize = 4;
 /// （6〜4 弦が最低弦の単音・パワーコード）
 const CHUG_LOWEST_STRING: usize = 3;
 const CHUG_MAX_SPAN: usize = 3;
+/// 先読みの上限 [s]（§7.6）
+pub const MAX_LOOKAHEAD: f32 = 0.03;
+/// 先読みの待ち行列に溜められるイベントの数（これを超えたら捨てる。オーディオのスレッドで確保し直さない）
+const MIDI_QUEUE: usize = 1024;
+/// ストロークの最初のノートオンからこれ以内（先読みの長さまで）に続けて来るノートオンを、ひとつの和音にまとめる [s]
+const GATHER_MAX: f32 = 0.03;
 /// Palm Mute の CC 番号
 pub const PALM_MUTE_CC: u8 = 20;
 /// ビブラートの深さを送る CC（Mod Wheel）
@@ -135,6 +146,23 @@ struct Incoming {
     channel: Option<u8>,
 }
 
+/// 先読み（§7.6）の待ち行列に入れる MIDI のイベント
+#[derive(Clone, Copy)]
+enum Midi {
+    On(Incoming),
+    Off(u8),
+    Palm(f32),
+    Wheel(f32),
+    Bend(f32),
+}
+
+#[derive(Clone, Copy)]
+struct Queued {
+    /// 処理する時刻 [サンプル]（届いた時刻 + 先読み）
+    due: u64,
+    ev: Midi,
+}
+
 /// 直前の和音のストローク（ゴーストストロークの元、§7.7 の 2）
 #[derive(Clone, Copy, Debug)]
 struct LastChord {
@@ -170,6 +198,10 @@ pub struct Engine {
     /// まだ弾いていない（ストロークの途中の）ノート
     pending: [Option<Pending>; NUM_STRINGS],
     incoming: [Option<Incoming>; MAX_NOTES],
+    /// 先読みの待ち行列（§7.6。先読み 0 で空なら通さない）
+    midi: VecDeque<Queued>,
+    /// 今溜まっているノートオンの期限（ストロークの楽譜の上の時刻。先読みがなければ None で、今の時刻）
+    stroke_at: Option<u64>,
     fingering: Fingering,
     book: ChordBook,
     /// 直前の和音で使ったフォームの型
@@ -225,6 +257,8 @@ impl Engine {
             held: [None; NUM_STRINGS],
             pending: [None; NUM_STRINGS],
             incoming: [None; MAX_NOTES],
+            midi: VecDeque::with_capacity(MIDI_QUEUE),
+            stroke_at: None,
             fingering: Fingering::default(),
             book: ChordBook::new(),
             last_template: None,
@@ -260,26 +294,139 @@ impl Engine {
     }
 
     pub fn note_on(&mut self, note: u8, velocity: f32) {
-        self.queue(Incoming { note, velocity, string: None, channel: None });
+        self.submit(Midi::On(Incoming { note, velocity, string: None, channel: None }));
     }
 
     /// 弦を指定して弾く（0 = 1 弦。None なら運指で決める）。その弦で出せない音なら鳴らさない
     pub fn note_on_string(&mut self, note: u8, velocity: f32, string: Option<usize>) {
-        self.queue(Incoming { note, velocity, string, channel: None });
+        self.submit(Midi::On(Incoming { note, velocity, string, channel: None }));
     }
 
     /// MIDI チャンネル付きのノートオン（0 = ch 1）。String Select が Channel なら ch 1〜6 が 1〜6 弦
     pub fn note_on_channel(&mut self, note: u8, velocity: f32, channel: u8) {
-        self.queue(Incoming { note, velocity, string: None, channel: Some(channel) });
+        self.submit(Midi::On(Incoming { note, velocity, string: None, channel: Some(channel) }));
     }
 
-    fn queue(&mut self, ev: Incoming) {
+    pub fn note_off(&mut self, note: u8) {
+        self.submit(Midi::Off(note));
+    }
+
+    /// CC 20 の Palm Mute（0 … 1）。ノブの値と大きいほうが効く。
+    /// 一度受け取ったら、リセットまで Auto Palm Mute は乗せない（手のひらを明示している）
+    pub fn set_palm_mute(&mut self, value: f32) {
+        self.submit(Midi::Palm(value));
+    }
+
+    /// CC 1 の Mod Wheel（0 … 1）。押さえている弦すべてにビブラートをかける
+    pub fn set_mod_wheel(&mut self, value: f32) {
+        self.submit(Midi::Wheel(value));
+    }
+
+    /// −1 … 1（ベンドの幅は Patch::bend_range）
+    pub fn set_pitch_bend(&mut self, value: f32) {
+        self.submit(Midi::Bend(value));
+    }
+
+    /// 先読みの長さ [s]（直前の render で受け取った値）
+    fn lookahead(&self) -> f32 {
+        self.patch.lookahead.clamp(0.0, MAX_LOOKAHEAD)
+    }
+
+    /// 先読みの長さ [サンプル]。プラグインはこれをアンプの遅延に足してホストに報告する
+    pub fn lookahead_samples(lookahead: f32, fs: f32) -> u64 {
+        (lookahead.clamp(0.0, MAX_LOOKAHEAD) * fs).round() as u64
+    }
+
+    /// イベントを受け取る。先読みがなく待ち行列も空ならすぐ処理し、そうでなければ届いた時刻 + 先読みを期限にして並べる
+    fn submit(&mut self, ev: Midi) {
+        let l = Self::lookahead_samples(self.lookahead(), self.fs);
+        if l == 0 && self.midi.is_empty() {
+            self.apply(ev);
+        } else if self.midi.len() < MIDI_QUEUE {
+            self.midi.push_back(Queued { due: self.clock + l, ev });
+        }
+    }
+
+    fn apply(&mut self, ev: Midi) {
+        match ev {
+            Midi::On(i) => self.add_incoming(i),
+            Midi::Off(note) => self.release_note(note),
+            Midi::Palm(v) => {
+                self.palm_cc = v.clamp(0.0, 1.0);
+                self.palm_manual = true;
+            }
+            Midi::Wheel(v) => self.mod_wheel = v.clamp(0.0, 1.0),
+            Midi::Bend(v) => self.bend = v.clamp(-1.0, 1.0),
+        }
+    }
+
+    /// 期限の来たイベントを処理する（ブロックの頭で呼ぶ、§7.6）。
+    /// 次のノートオンが揺らぎで拍より前に突っ込むなら、そのノートの期限までのイベントをまとめて今処理する
+    fn take_due(&mut self) {
+        let now = self.clock;
+        self.take_until(now);
+        let next_on = self.midi.iter().find_map(|q| matches!(q.ev, Midi::On(_)).then_some(q.due));
+        if let Some(due) = next_on {
+            let shift = (self.stroke_offset(due) * self.fs).round() as i64;
+            if shift < 0 && due as i64 + shift <= now as i64 {
+                self.take_until(due);
+            }
+        }
+    }
+
+    /// 待ち行列の先頭から、期限が `until` 以下のイベントを順に処理する
+    fn take_until(&mut self, until: u64) {
+        while let Some(q) = self.midi.front().copied() {
+            if q.due > until {
+                break;
+            }
+            self.midi.pop_front();
+            let Midi::On(first) = q.ev else {
+                self.apply(q.ev);
+                continue;
+            };
+            if self.stroke_at.is_none() {
+                self.stroke_at = Some(q.due);
+            }
+            self.add_incoming(first);
+            // ばらけて届いた和音: 続けて来るノートオンを先読みの長さまで一緒に取り出す
+            let gather = Self::lookahead_samples(self.lookahead().min(GATHER_MAX), self.fs);
+            while let Some(next) = self.midi.front().copied() {
+                match next.ev {
+                    Midi::On(i) if next.due <= q.due + gather => {
+                        self.midi.pop_front();
+                        self.add_incoming(i);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    /// 楽譜の上で時刻 `at` に始まるストロークの、揺らぎによるずれ [s]（負なら前に突っ込む）
+    fn stroke_offset(&self, at: u64) -> f32 {
+        let moment = Moment::new(self.beat_at(at), self.tempo, at, self.fs);
+        humanize::stroke_delay(self.patch.humanize, &moment, self.lookahead())
+    }
+
+    /// 時刻 `at` から `delay` [s] ずらした時刻。今より前にはしない
+    fn shifted(&self, at: u64, delay: f32) -> u64 {
+        ((at as i64 + (delay * self.fs) as i64).max(self.clock as i64)) as u64
+    }
+
+    /// まだ処理していないノートオンが、今から `within` [s] 以内に来るか（先読みで見える分だけ）
+    fn note_coming(&self, within: f32) -> bool {
+        let until = self.clock + (within * self.fs) as u64;
+        self.midi.iter().any(|q| matches!(q.ev, Midi::On(_)) && q.due <= until)
+    }
+
+    fn add_incoming(&mut self, ev: Incoming) {
         if let Some(slot) = self.incoming.iter_mut().find(|i| i.is_none()) {
             *slot = Some(ev);
         }
     }
 
-    pub fn note_off(&mut self, note: u8) {
+    fn release_note(&mut self, note: u8) {
         // まだ弦に割り当てていなければ、なかったことにする
         for slot in self.incoming.iter_mut() {
             if slot.is_some_and(|i| i.note == note) {
@@ -321,27 +468,17 @@ impl Engine {
         }
     }
 
-    /// ホストのテンポと、今の（次に render するブロックの頭の）拍の位置。止まっていれば `beat` は None
+    /// ホストのテンポと、今の（次に render するブロックの頭の）拍の位置。止まっていれば `beat` は None。
+    /// 先読みがあれば音はその分遅れて出るので、拍の位置も先読みの分あとの時刻に対応させる
     pub fn set_transport(&mut self, bpm: f32, beat: Option<f64>) {
         self.set_tempo(bpm);
-        self.transport = beat.filter(|b| b.is_finite()).map(|b| (b, self.clock));
+        let l = Self::lookahead_samples(self.lookahead(), self.fs);
+        self.transport = beat.filter(|b| b.is_finite()).map(|b| (b, self.clock + l));
     }
 
     /// 時刻 `clock` の拍の位置
     fn beat_at(&self, clock: u64) -> Option<f64> {
-        self.transport.map(|(b, c)| b + (clock.saturating_sub(c)) as f64 / self.fs as f64 * self.tempo as f64 / 60.0)
-    }
-
-    /// CC 20 の Palm Mute（0 … 1）。ノブの値と大きいほうが効く。
-    /// 一度受け取ったら、リセットまで Auto Palm Mute は乗せない（手のひらを明示している）
-    pub fn set_palm_mute(&mut self, value: f32) {
-        self.palm_cc = value.clamp(0.0, 1.0);
-        self.palm_manual = true;
-    }
-
-    /// CC 1 の Mod Wheel（0 … 1）。押さえている弦すべてにビブラートをかける
-    pub fn set_mod_wheel(&mut self, value: f32) {
-        self.mod_wheel = value.clamp(0.0, 1.0);
+        self.transport.map(|(b, c)| b + (clock as f64 - c as f64) / self.fs as f64 * self.tempo as f64 / 60.0)
     }
 
     /// 弦ごとの今のビブラートの上がり幅 [半音]
@@ -349,13 +486,10 @@ impl Engine {
         self.vibrato.offsets()
     }
 
-    /// −1 … 1（ベンドの幅は Patch::bend_range）
-    pub fn set_pitch_bend(&mut self, value: f32) {
-        self.bend = value.clamp(-1.0, 1.0);
-    }
-
     pub fn all_notes_off(&mut self) {
         self.incoming = [None; MAX_NOTES];
+        self.midi.clear();
+        self.stroke_at = None;
         for s in 0..NUM_STRINGS {
             self.held[s] = None;
             self.pending[s] = None;
@@ -371,6 +505,8 @@ impl Engine {
         self.held = [None; NUM_STRINGS];
         self.pending = [None; NUM_STRINGS];
         self.incoming = [None; MAX_NOTES];
+        self.midi.clear();
+        self.stroke_at = None;
         self.fingering.reset();
         self.pendulum.reset();
         self.last_template = None;
@@ -413,6 +549,8 @@ impl Engine {
 
     /// 溜まったノートオンを弦に割り当て、ストロークの時刻を決める
     fn resolve(&mut self) {
+        // 先読みがあれば、楽譜の上でストロークが始まる時刻（ノートオンの期限）
+        let at = self.stroke_at.take();
         // 昇順に並べ、同じノートはひとつにまとめる
         let mut notes = [(0u8, 0f32); MAX_NOTES];
         let mut forced = [None; NUM_STRINGS];
@@ -445,7 +583,7 @@ impl Engine {
             return;
         }
 
-        let now = self.clock;
+        let now = at.unwrap_or(self.clock);
         let window = (CHORD_WINDOW * self.fs) as u64;
         let joining = self.stroke.filter(|st| now <= st.start + window);
 
@@ -520,7 +658,7 @@ impl Engine {
                 if dir == Stroke::Up && count >= UP_SKIP_FROM && mean < UP_SKIP_MAX_VELOCITY {
                     Self::skip_lowest(&mut voices);
                 }
-                let start = now + (humanize::stroke_delay(amount, &moment) * self.fs) as u64;
+                let start = self.shifted(now, humanize::stroke_delay(amount, &moment, self.lookahead()));
                 let mut st = StrokeState { start, dir, step, strings: [false; NUM_STRINGS], moment };
                 self.add_muted_strings(&voices, mean, &mut st);
                 self.remember_chord(&voices, beat, mean);
@@ -699,7 +837,9 @@ impl Engine {
                 return;
             }
         };
-        let grace = GHOST_GRACE as f64 * self.tempo as f64 / 60.0;
+        // 先読みで格子のすぐあとまで見えていれば、待たずに決める（§7.6）
+        let wait = if self.lookahead() >= GHOST_GRACE { 0.0 } else { GHOST_GRACE };
+        let grace = wait as f64 * self.tempo as f64 / 60.0;
         while lc.next_slot + grace <= beat {
             let slot = lc.next_slot;
             if slot > lc.beat + GHOST_SPAN + 1e-9 {
@@ -708,7 +848,9 @@ impl Engine {
             }
             lc.next_slot += self.pendulum.grid(slot);
             // 和音を押さえたままなら空振り（腕だけ振れる）。押さえる音があるときも入れない
-            let free = self.held.iter().all(Option::is_none) && self.pending.iter().all(Option::is_none);
+            let free = self.held.iter().all(Option::is_none)
+                && self.pending.iter().all(Option::is_none)
+                && !self.note_coming(GHOST_GRACE);
             let chance = 0.5 * (1.0 + hash_bipolar(0x6057, (slot * 960.0).round() as i64 as u32));
             if free && beat - slot < GHOST_LATE && chance < self.patch.ghost_strokes {
                 self.ghost_stroke(slot, &lc);
@@ -734,7 +876,7 @@ impl Engine {
         }
         // 腕はパターンと同じ速さで振れている（弱く当たるのは、ピックを浅く当てるから）
         let step = stroke::strum_step(self.patch.strum_spread, lc.velocity, self.tempo, dir) * self.fs;
-        let start = now + (humanize::stroke_delay(self.patch.humanize, &moment) * self.fs) as u64;
+        let start = self.shifted(now, humanize::stroke_delay(self.patch.humanize, &moment, self.lookahead()));
         let hand = self.fingering.hand();
         let (mut rank, mut offset) = (0, 0.0);
         for i in 0..NUM_STRINGS {
@@ -818,6 +960,7 @@ impl Engine {
         while start < left.len() {
             let len = BLOCK.min(left.len() - start);
 
+            self.take_due();
             self.resolve();
             self.ghost_strokes();
             self.auto_palm.hold(self.clock, self.fs, len as f32 / self.fs);
@@ -1353,6 +1496,118 @@ mod tests {
             .filter(|&s| frets[s].is_some())
             .map(|s| e.last_pluck[s].map_or(-1.0, |c| c as f64 / spb))
             .collect()
+    }
+
+    /// 先読みのある Patch を渡してから（イベントの期限は直前の render の値で決まる）、120 BPM で拍 0 から再生する
+    fn lookahead_engine(p: &Patch) -> Engine {
+        let mut e = Engine::new(48_000.0);
+        let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+        e.render(p, &mut l, &mut r);
+        e.set_transport(120.0, Some(0.0));
+        e
+    }
+
+    #[test]
+    fn lookahead_only_delays_the_sound() {
+        // Humanize 0 なら、先読み 10 ms の出力は 0 ms の出力をちょうど 480 サンプル遅らせたもの
+        let run = |lookahead: f32| {
+            let p = Patch { amp_on: false, hum: 0.0, humanize: 0.0, lookahead, ..Patch::default() };
+            let mut e = lookahead_engine(&p);
+            let mut out = vec![];
+            for notes in [&[45u8][..], &[40, 47, 52], &[43, 47, 50, 55, 59, 67]] {
+                for &n in notes {
+                    e.note_on(n, 0.8);
+                }
+                let (mut l, mut r) = (vec![0.0; 9_600], vec![0.0; 9_600]);
+                e.render(&p, &mut l, &mut r);
+                out.extend(l);
+                for &n in notes {
+                    e.note_off(n);
+                }
+            }
+            out
+        };
+        let (a, b) = (run(0.0), run(0.01));
+        let err: f32 = a[..a.len() - 480].iter().zip(&b[480..]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        let peak = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(err <= peak * 1e-6, "{err} vs {peak}");
+        assert!(b[..480].iter().all(|&x| x == b[0]), "音は先読みの分だけ遅れて出る");
+    }
+
+    /// 6 音を `gap` [s] ずつずらして送り、押さえたフレットを返す
+    fn rolled(lookahead: f32, gap: f32) -> [Option<u8>; NUM_STRINGS] {
+        let p = Patch { amp_on: false, humanize: 0.0, lookahead, ..Patch::default() };
+        let mut e = lookahead_engine(&p);
+        for n in [48, 52, 55, 60, 64] {
+            e.note_on(n, 0.8);
+            energy(&mut e, &p, gap);
+        }
+        energy(&mut e, &p, 0.1);
+        e.held_frets()
+    }
+
+    #[test]
+    fn rolled_chord_is_gathered_with_lookahead() {
+        // キーボードで 8 ms ずつばらけた C は、先読み 30 ms ならそろえて弾いたときと同じフォームになる
+        let together = rolled(0.03, 0.0);
+        assert_eq!(rolled(0.03, 0.008), together);
+        assert_eq!(together, rolled(0.0, 0.0));
+        // 先読みがなければ 1 音ずつの探索になって、フォームとは違う弦になる
+        assert_ne!(rolled(0.0, 0.008), together);
+    }
+
+    /// 8 分で `n` 回弾き、弾いた時刻の拍からのずれ [サンプル] を返す
+    fn onsets(p: &Patch, n: usize) -> Vec<i64> {
+        let mut e = lookahead_engine(p);
+        let l = Engine::lookahead_samples(p.lookahead, 48_000.0) as i64;
+        let step = 12_000;
+        (0..n)
+            .map(|_| {
+                let due = e.clock as i64 + l;
+                e.note_on(45, 0.7);
+                energy(&mut e, p, step as f32 / 48_000.0 - 0.01);
+                e.note_off(45);
+                energy(&mut e, p, 0.01);
+                e.last_pluck[4].unwrap() as i64 - due
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lookahead_lets_strokes_rush() {
+        let p = Patch { amp_on: false, lookahead: 0.01, ..Patch::default() };
+        let d = onsets(&p, 16);
+        // 拍をはさんで ±2 ms（ブロックの 32 サンプルの丸めを足す）、平均はほぼ拍の上
+        assert!(d.iter().any(|&x| x < 0) && d.iter().any(|&x| x > 0), "{d:?}");
+        assert!(d.iter().all(|&x| (-96..=96 + 32).contains(&x)), "{d:?}");
+        let mean = d.iter().sum::<i64>() as f32 / d.len() as f32;
+        assert!(mean.abs() < 48.0, "{mean} {d:?}");
+        // 先読みがなければ遅らせる向きだけ
+        let late = onsets(&Patch { lookahead: 0.0, ..p }, 16);
+        assert!(late.iter().all(|&x| x >= 0), "{late:?}");
+    }
+
+    #[test]
+    fn ghost_strokes_do_not_wait_with_lookahead() {
+        // 拍 0.5 の格子に入るゴーストストロークは、先読みがなければ 3 ms 待ってから、あれば格子の時刻に弾く
+        let ghost_at = |lookahead: f32| {
+            let p = Patch { ghost_strokes: 1.0, humanize: 0.0, amp_on: false, lookahead, ..Patch::default() };
+            let mut e = lookahead_engine(&p);
+            let l = Engine::lookahead_samples(lookahead, 48_000.0) as f64;
+            for n in [43, 47, 50, 55, 59, 67] {
+                e.note_on(n, 0.8);
+            }
+            energy(&mut e, &p, 0.15);
+            for n in [43, 47, 50, 55, 59, 67] {
+                e.note_off(n);
+            }
+            energy(&mut e, &p, 0.15);
+            // 1 弦の最後に弾いた時刻を拍に直す
+            (e.last_pluck[0].unwrap() as f64 - l - BLOCK as f64) / 24_000.0
+        };
+        let (late, early) = (ghost_at(0.0), ghost_at(0.01));
+        assert!((0.505..0.51).contains(&late), "{late}");
+        assert!((0.499..0.503).contains(&early), "{early}");
     }
 
     #[test]

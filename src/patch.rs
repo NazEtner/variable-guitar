@@ -108,6 +108,8 @@ pub struct Patch {
     pub slide_time: f32,
     /// ピッチベンドの幅 [半音]
     pub bend_range: f32,
+    /// 先読み [s]（0 … 0.03、§7.6）。この分だけ音を遅らせてホストに報告し、先のイベントを見て弾き方を決める
+    pub lookahead: f32,
     /// 長く伸ばした単音・2 音に遅れてかけるビブラートの深さ（0 … 1、§7.5）
     pub auto_vibrato: f32,
     /// ビブラートの深さ 1（Auto Vibrato 1 か Mod Wheel いっぱい）での上がり幅 [半音]
@@ -231,6 +233,7 @@ impl Default for Patch {
             legato: true,
             slide_time: 0.1,
             bend_range: 2.0,
+            lookahead: 0.0,
             auto_vibrato: 0.3,
             vibrato_depth: 0.5,
             vibrato_rate: 5.5,

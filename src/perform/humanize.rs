@@ -15,7 +15,8 @@ const ANGLE_JITTER: f32 = 2.0 * std::f32::consts::PI / 180.0;
 /// ベロシティ 0.8 付近では 1 % が約 0.3 dB（ベロシティ 0 … 1 で 36 dB）なので、力の揺らぎは控えめにする
 const FORCE_DRIFT: f32 = 0.03;
 const FORCE_JITTER: f32 = 0.025;
-/// ストロークの遅れの最大 [s]（先読みがないので遅らせる向きだけ）
+/// ストロークの遅れの幅 [s]。先読みがなければ遅らせる向きだけ（0 … DELAY_MAX）、
+/// あれば先読みの分だけ前にずらす（最大で ±DELAY_MAX / 2、§7.6）
 const DELAY_MAX: f32 = 0.004;
 /// ストロークの中の隣の弦までの遅れのばらつき
 const STEP_JITTER: f32 = 0.15;
@@ -128,13 +129,15 @@ pub fn feel(amount: f32, m: &Moment, note: u8, string: usize, fretted: bool) -> 
     }
 }
 
-/// ストローク全体の遅れ [s]（0 … 4 ms × Humanize）。漂う分と 1 音ごとの分を半分ずつ
-pub fn stroke_delay(amount: f32, m: &Moment) -> f32 {
+/// ストローク全体の遅れ [s]（0 … 4 ms × Humanize）。漂う分と 1 音ごとの分を半分ずつ。
+/// `early` [s] は先読みの長さで、範囲を min(early, 2 ms × Humanize) だけ前にずらす（負なら拍より前に突っ込む）
+pub fn stroke_delay(amount: f32, m: &Moment, early: f32) -> f32 {
     if amount <= 0.0 {
         return 0.0;
     }
     let x = 0.5 * drift(Channel::Delay, m.time) + 0.5 * m.jitter(Channel::Delay, 0, 0);
-    amount * DELAY_MAX * 0.5 * (1.0 + x.clamp(-1.0, 1.0))
+    let half = amount * DELAY_MAX * 0.5;
+    half * (1.0 + x.clamp(-1.0, 1.0)) - early.clamp(0.0, half)
 }
 
 /// ストロークの中で、`rank` 番目の弦の手前の間隔に掛ける倍率
@@ -190,8 +193,11 @@ mod tests {
             assert!(f.angle.abs() <= ANGLE_DRIFT + ANGLE_JITTER);
             assert!((f.force - 1.0).abs() <= FORCE_DRIFT + FORCE_JITTER + 1e-6);
             assert!((PRESS_MIN..=PRESS_MIN + PRESS_RANGE).contains(&f.press));
-            let d = stroke_delay(1.0, &m);
+            let d = stroke_delay(1.0, &m, 0.0);
             assert!((0.0..=DELAY_MAX).contains(&d));
+            // 先読みが十分あれば拍をはさむ
+            let e = stroke_delay(1.0, &m, 0.03);
+            assert!((-DELAY_MAX / 2.0..=DELAY_MAX / 2.0).contains(&e) && (d - e - DELAY_MAX / 2.0).abs() < 1e-7);
         }
     }
 

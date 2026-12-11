@@ -1,8 +1,8 @@
 //! Variable Guitar — 弦・ピック・ピックアップを実物の値から物理的にありえない値まで
 //! 連続的に変えられるエレキギター音源。設計は docs/DESIGN.md を参照。
 //!
-//! 今は §10 の 1〜3（線形の弦・ピック・ピックアップ、駒とネックを通した結合、
-//! 運指・コードフォームの辞書・ストロークの振り子）と、内蔵アンプ・エフェクト。
+//! 今は §10 の 1〜4・6 と 7 の大半（弦・ピック・ピックアップ、駒とネックを通した結合、
+//! 運指・コードフォームの辞書・ストローク、ミュート・レガート・ビブラート・先読み）と、内蔵アンプ・エフェクト。
 
 // DSP のループは同じ添字で複数の配列（SoA）を読み書きするので、添字のループのほうが読みやすい
 #![allow(clippy::needless_range_loop)]
@@ -33,6 +33,7 @@ pub struct VariableGuitar {
     engine: Engine,
     /// ホストに報告している遅延 [サンプル]
     latency: u32,
+    sample_rate: f32,
 }
 
 impl Default for VariableGuitar {
@@ -41,15 +42,17 @@ impl Default for VariableGuitar {
             params: Arc::new(VariableGuitarParams::default()),
             engine: Engine::new(48_000.0),
             latency: 0,
+            sample_rate: 48_000.0,
         }
     }
 }
 
 impl VariableGuitar {
-    /// 内蔵アンプとオーバードライブのオーバーサンプリングの分の遅延（DAW に補償してもらう）
-    fn amp_latency(&self) -> u32 {
+    /// 内蔵アンプとオーバードライブのオーバーサンプリングの分と、先読み（§7.6）の分の遅延（DAW に補償してもらう）
+    fn total_latency(&self) -> u32 {
         let on = |b: bool| if b { amp::oversample::LATENCY } else { 0 };
-        on(self.params.amp_on.value()) + on(self.params.od_on.value())
+        let lookahead = Engine::lookahead_samples(self.params.lookahead.value() * 1e-3, self.sample_rate) as u32;
+        on(self.params.amp_on.value()) + on(self.params.od_on.value()) + lookahead
     }
 
     fn handle_event(&mut self, event: NoteEvent<()>) {
@@ -104,8 +107,9 @@ impl Plugin for VariableGuitar {
         buffer_config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
+        self.sample_rate = buffer_config.sample_rate;
         self.engine = Engine::new(buffer_config.sample_rate);
-        self.latency = self.amp_latency();
+        self.latency = self.total_latency();
         context.set_latency_samples(self.latency);
         true
     }
@@ -120,7 +124,7 @@ impl Plugin for VariableGuitar {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let latency = self.amp_latency();
+        let latency = self.total_latency();
         if latency != self.latency {
             self.latency = latency;
             context.set_latency_samples(latency);

@@ -11,6 +11,7 @@
 //! cargo run --release --example render -- <出力.wav> note <MIDI ノート> <ベロシティ 0…1> [秒数] [名前=値 ...]
 //! ```
 //! `string=3` で弾く弦を指定できる（1 = 1 弦。省くと運指で決める）。
+//! `lookahead=0.01` で先読み（§7.6）を入れると、DAW の遅延補償と同じく先読みの分の頭を切って書き出す。
 //! ```text
 //! ```
 //! 48 kHz・16 bit・ステレオ。パラメータは既定値（Patch::default）で、
@@ -505,6 +506,7 @@ fn main() {
             "release_touch" => p.release_touch = v,
             "legato" => p.legato = v != 0.0,
             "slide_time" => p.slide_time = v,
+            "lookahead" => p.lookahead = v,
             "auto_vibrato" => p.auto_vibrato = v,
             "vibrato_depth" => p.vibrato_depth = v,
             "vibrato_rate" => p.vibrato_rate = v,
@@ -561,7 +563,9 @@ fn main() {
     // 同じ時刻ならノートオフを先に
     timeline.sort_by_key(|&(t, on, _, _)| (t, on));
 
-    let n = (secs * FS) as usize;
+    // 先読み（§7.6）の分だけ音が遅れるので、DAW の遅延補償と同じく頭を切って合わせる
+    let latency = Engine::lookahead_samples(patch.lookahead, FS) as usize;
+    let n = (secs * FS) as usize + latency;
     let mut left = vec![0.0f32; n];
     let mut right = vec![0.0f32; n];
     let mut e = Engine::new(FS);
@@ -597,6 +601,9 @@ fn main() {
         i = end;
     }
     let elapsed = started.elapsed().as_secs_f32();
+    left.drain(..latency);
+    right.drain(..latency);
+    let n = n - latency;
 
     let peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
     let rms = (left.iter().chain(&right).map(|x| x * x).sum::<f32>() / (2 * n) as f32).sqrt();
