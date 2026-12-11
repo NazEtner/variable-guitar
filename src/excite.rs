@@ -72,6 +72,10 @@ const FINGER_STIFFNESS: f32 = 4e3;
 const FINGER_WIDTH: f32 = 0.008;
 const FINGER_RELEASE_TIME: f32 = 1.0e-3;
 const FINGER_PUSH_TIME: f32 = 3.0e-3;
+/// 指を緩めたとき、押し下げられていた弦がフレットから浮き上がりきるまでの時間 [s]、
+/// 指先がたわみを受け持つまでの時間 [s]（§7.7 の 3）
+const LIFT_RELEASE_TIME: f32 = 3.0e-3;
+const LIFT_PUSH_TIME: f32 = 1.0e-3;
 /// 押さえていた指の先は、フレットよりナット側のこの位置にある [m]
 pub const FINGER_BEHIND_FRET: f32 = 0.008;
 /// プリングで指が弦を引く向き（垂直から測った角度 [rad]。指板と平行に近い）
@@ -94,6 +98,19 @@ pub fn hammer_depth(from: f32, to: f32) -> f32 {
 }
 
 impl Pluck {
+    /// 指を緩める: フレットまで押し下げられていた弦（たわみ `depth` [m]）が、指先（駒から `x` [m]）の下から浮き上がる
+    pub fn lift(depth: f32, x: f32, length: f32) -> Self {
+        Self {
+            height: depth,
+            alpha: (x / length).clamp(0.005, 0.98),
+            edge: FINGER_WIDTH,
+            release_time: LIFT_RELEASE_TIME,
+            speed: depth / LIFT_PUSH_TIME,
+            gap: 0.0,
+            stiffness: FINGER_STIFFNESS,
+        }
+    }
+
     /// プリング: 指先（駒から `x` [m]、長さ `length` の弦の上）が弦を引っかけて離す
     pub fn finger(velocity: f32, x: f32, length: f32) -> Self {
         let v = velocity.clamp(0.0, 1.0);
@@ -156,6 +173,13 @@ impl Touch {
             stiffness: LEFT_MUTE_STIFFNESS,
             points: LEFT_MUTE_POINTS,
         }
+    }
+
+    /// 押さえていた指を緩めて、弦から浮かせきらずに触れたまま止める（§7.7 の 3）。
+    /// `amount` は Release Touch（1 でミュート弦の左手と同じ強さ）
+    pub fn lifted(scale: f32, fret: f32, amount: f32) -> Self {
+        let a = amount.max(0.0);
+        Self { damping: LEFT_MUTE_DAMPING * a, stiffness: LEFT_MUTE_STIFFNESS * a, ..Self::left_hand(scale, fret) }
     }
 
     /// 右手の手のひらを駒の近く（`x` [m]）に乗せる。`amount` は 0 … 1（Palm Mute）。

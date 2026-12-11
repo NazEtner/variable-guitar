@@ -98,6 +98,8 @@ pub struct Patch {
     pub dead_note_threshold: f32,
     /// ノートオフ後に弦が止まるまでの T60 [s]
     pub release: f32,
+    /// ノートオフで指を緩めて弦に触れたまま止める強さ（0 = 触れずに Release の速さで減衰させるだけ、§7.7 の 3）
+    pub release_touch: f32,
     /// 押さえている音に重ねて次のノートが来たら、ピッキングせずハンマリング / プリング / スライドにする（§7.4）
     pub legato: bool,
     /// 5 フレット動くスライドにかかる時間 [s]（距離の平方根に比例）
@@ -222,6 +224,7 @@ impl Default for Patch {
             ghost_strokes: 0.2,
             dead_note_threshold: 0.08,
             release: 0.12,
+            release_touch: 1.0,
             legato: true,
             slide_time: 0.1,
             bend_range: 2.0,

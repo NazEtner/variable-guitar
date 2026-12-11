@@ -353,6 +353,24 @@ impl GuitarString {
         }
     }
 
+    /// 押さえていた指を緩める（§7.7 の 3）。弦はフレットから離れて開放の長さに戻り、指は `touch` で触れたまま止める。
+    /// 鳴っている振動は状態ごと開放の長さに移るので、止まるときの音は止める時点の振幅で決まる
+    pub fn lift(&mut self, touch: Touch) {
+        self.fret = 0;
+        self.pos = 0.0;
+        self.touches[TOUCH_LEFT] = Some(touch);
+        self.release();
+    }
+
+    /// `lift` のあと、次の `update` で開放の長さにしてから呼ぶ。`from` を押さえていたぶん指板へたわんでいた弦が、
+    /// 指先の下から浮き上がる（垂直偏波）。たわみはハンマリングの深さと同じ式（ナットから `from` フレット）
+    pub fn lift_off(&mut self, p: &Patch, from: u8) {
+        let l = self.length(p);
+        let x = p.scale * 2f32.powf(-(from as f32) / 12.0) + FINGER_BEHIND_FRET;
+        let depth = hammer_depth(0.0, from as f32);
+        self.start_pick(Pluck::lift(depth, x.min(l), l), [1.0, 0.0], l);
+    }
+
     /// 指を離す（弦を止める）
     pub fn release(&mut self) {
         self.released = true;

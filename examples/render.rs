@@ -449,6 +449,7 @@ fn main() {
             "dead_note_threshold" => p.dead_note_threshold = v,
             "ghost_strokes" => p.ghost_strokes = v,
             "release" => p.release = v,
+            "release_touch" => p.release_touch = v,
             "legato" => p.legato = v != 0.0,
             "slide_time" => p.slide_time = v,
             "auto_vibrato" => p.auto_vibrato = v,

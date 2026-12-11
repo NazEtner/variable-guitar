@@ -183,6 +183,8 @@ pub struct Engine {
     palm_cc: f32,
     /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
     press: [f32; NUM_STRINGS],
+    /// 指を緩めたばかりで、次のブロックの頭で浮き上がらせる弦（値は押さえていたフレット、§7.7 の 3）
+    lifting: [Option<u8>; NUM_STRINGS],
     /// CC 1 で受け取ったビブラートの深さ（0 … 1）
     mod_wheel: f32,
     vibrato: Vibrato,
@@ -226,6 +228,7 @@ impl Engine {
             bend: 0.0,
             palm_cc: 0.0,
             press: [0.0; NUM_STRINGS],
+            lifting: [None; NUM_STRINGS],
             mod_wheel: 0.0,
             vibrato: Vibrato::default(),
             body: Body::new(),
@@ -277,10 +280,25 @@ impl Engine {
                 self.held[s] = None;
                 self.press[s] = 0.0;
                 if self.pending[s].take().is_none() {
-                    self.strings[s].release();
+                    self.stop_string(s);
                 }
             }
         }
+    }
+
+    /// 弦を止める（§7.7 の 3）。押さえていた弦は指を緩めてその位置に触れたまま、開放弦は手の位置の指を乗せる。
+    /// Release Touch が 0 なら触れずに、決まった速さで減衰させるだけ
+    fn stop_string(&mut self, s: usize) {
+        let amount = self.patch.release_touch;
+        let string = &mut self.strings[s];
+        if amount <= 0.0 {
+            string.release();
+            return;
+        }
+        let fret = string.fret();
+        let at = if fret > 0 { fret as f32 } else { self.fingering.hand() };
+        string.lift(Touch::lifted(self.patch.scale, at, amount));
+        self.lifting[s] = (fret > 0).then_some(fret);
     }
 
     pub fn set_tempo(&mut self, bpm: f32) {
@@ -356,6 +374,7 @@ impl Engine {
         self.bend = 0.0;
         self.palm_cc = 0.0;
         self.press = [0.0; NUM_STRINGS];
+        self.lifting = [None; NUM_STRINGS];
         self.mod_wheel = 0.0;
         self.vibrato.reset();
     }
@@ -782,6 +801,7 @@ impl Engine {
                 match self.pending[s] {
                     Some(p) if p.at <= self.clock && p.art != Articulation::Pick => {
                         self.pending[s] = None;
+                        self.lifting[s] = None;
                         self.last_pluck[s] = Some(self.clock);
                         let from = string.fret();
                         string.set_touch(TOUCH_LEFT, None);
@@ -802,6 +822,7 @@ impl Engine {
                     }
                     Some(p) if p.at <= self.clock => {
                         self.pending[s] = None;
+                        self.lifting[s] = None;
                         self.last_pluck[s] = Some(self.clock);
                         match p.mute {
                             Some(at) => {
@@ -826,6 +847,9 @@ impl Engine {
                     _ => {
                         string.set_touch(TOUCH_PALM, palm);
                         string.update(patch, bend + self.press[s], self.fs);
+                        if let Some(from) = self.lifting[s].take() {
+                            string.lift_off(patch, from);
+                        }
                     }
                 }
             }
@@ -1290,6 +1314,48 @@ mod tests {
         assert!(quiet(ghost_run(&p, false, 0.3, 1.2)));
         // Ghost Strokes 0
         assert!(quiet(ghost_run(&Patch { ghost_strokes: 0.0, ..p }, true, 0.3, 1.2)));
+    }
+
+    /// `note` を `string` で弾いて `hold` 秒待ち、離したあとの区間 [ms] ごとの RMS を、離す直前に対する dB で返す
+    fn stop_profile(release_touch: f32, note: u8, string: usize, hold: f32, windows: &[(usize, usize)]) -> Vec<f32> {
+        let p = Patch { release_touch, amp_on: false, hum: 0.0, humanize: 0.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        energy(&mut e, &p, 0.001);
+        e.note_on_string(note, 0.8, Some(string));
+        let n = (hold * 48_000.0) as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        e.render(&p, &mut l, &mut r);
+        let pre = l[n - 1440..].iter().map(|x| x * x).sum::<f32>() / 1440.0;
+        e.note_off(note);
+        let m = 9600;
+        let (mut l, mut r) = (vec![0.0; m], vec![0.0; m]);
+        e.render(&p, &mut l, &mut r);
+        windows
+            .iter()
+            .map(|&(a, b)| {
+                let (a, b) = (a * 48, b * 48);
+                10.0 * (l[a..b].iter().map(|x| x * x).sum::<f32>() / (b - a) as f32 / pre).log10()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn release_touch_stops_the_string_sooner() {
+        // G2（6 弦 3 フレット）を弾いてすぐ離す: 触れたまま止めると、30〜60 ms には 10 dB 以上静か
+        let plain = stop_profile(0.0, 43, 5, 0.15, &[(30, 60)])[0];
+        let touch = stop_profile(1.0, 43, 5, 0.15, &[(30, 60)])[0];
+        assert!(touch < plain - 10.0, "{plain} {touch}");
+    }
+
+    #[test]
+    fn lifting_a_fretted_finger_makes_a_small_noise() {
+        // 減衰した G2 を離すと、たわんでいた弦が浮き上がって一瞬大きくなる
+        let lifted = stop_profile(1.0, 43, 5, 2.0, &[(3, 10)])[0];
+        assert!(lifted > 6.0, "{lifted}");
+        // 開放弦（たわみがない）と Release Touch 0 では大きくならない
+        let open = stop_profile(1.0, 40, 5, 2.0, &[(3, 10)])[0];
+        let plain = stop_profile(0.0, 43, 5, 2.0, &[(3, 10)])[0];
+        assert!(open < 1.0 && plain < 1.0, "{open} {plain}");
     }
 
     #[test]
