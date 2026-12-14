@@ -282,7 +282,7 @@ impl Default for VariableGuitarParams {
             pickup_mix: lin_param("Pickup Mix", 0.0, 0.0, 1.0, "", 2),
             coil_spacing: lin_param("Coil Spacing", 0.0, 0.0, 50.0, " mm", 1),
             aperture: log_param("Aperture", 8.0, 0.5, 40.0, " mm", 1),
-            polar: lin_param("Polar Sensitivity", 0.25, 0.0, 1.0, "", 2),
+            polar: lin_param("Polar Sensitivity", 0.1, 0.0, 1.0, "", 2),
             pickup_height: log_param("Pickup Height", 2.5, 0.3, 15.0, " mm", 2),
             magnet: lin_param("Magnet Strength", 1.0, 0.0, 4.0, "", 2),
             string_age: lin_param("String Age", 0.0, 0.0, 1.0, "", 2),

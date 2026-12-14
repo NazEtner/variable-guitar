@@ -223,7 +223,7 @@ impl Default for Patch {
             pickup_mix: 0.0,
             coil_spacing: 0.0,
             aperture: 8e-3,
-            polar: 0.25,
+            polar: 0.1,
             pickup_height: 2.5e-3,
             magnet: 1.0,
             string_age: 0.0,

@@ -77,7 +77,8 @@ impl Pluck {
 
 /// プリング（docs/DESIGN.md §7.4）: 離す指が弦を横に引っかけて弾く。
 /// いちばん強いときに引っかける深さ [m] と、ベロシティ 0 … 1 の幅 [dB]（ピックより狭い）
-const PULL_DISPLACEMENT: f32 = 1.0e-3;
+/// （ピックが指板と平行に押すようにしたとき、指と同じ向きになってピックとの差が縮んだので 1.0 mm から下げた）
+const PULL_DISPLACEMENT: f32 = 0.55e-3;
 const PULL_RANGE_DB: f32 = 18.0;
 /// 指先の肉のばね [N/m]、接触幅 [m]、離れるのにかかる時間 [s]、深さに届くまでの時間 [s]
 const FINGER_STIFFNESS: f32 = 4e3;
@@ -88,6 +89,9 @@ const FINGER_PUSH_TIME: f32 = 3.0e-3;
 /// 指先がたわみを受け持つまでの時間 [s]（§7.7 の 3）
 const LIFT_RELEASE_TIME: f32 = 3.0e-3;
 const LIFT_PUSH_TIME: f32 = 1.0e-3;
+/// 浮き上がるたわみのうち、弦の振動に移る割合（残りは触れたままの指先の肉が吸う）。ハンマリングの `HAMMER_COUPLING` と同じく、
+/// ピックが指板と平行に押すようにしたとき（主に垂直を拾うピックアップでピックが 8 dB 下がった）、ピックとの差をそろえるために入れた
+const LIFT_COUPLING: f32 = 0.4;
 /// 押さえていた指の先は、フレットよりナット側のこの位置にある [m]
 pub const FINGER_BEHIND_FRET: f32 = 0.008;
 /// プリングで指が弦を引く向き（垂直から測った角度 [rad]。指板と平行に近い）
@@ -96,8 +100,10 @@ pub const PULL_ANGLE: f32 = 1.2;
 /// ハンマリング（§7.4）: 指の速さ [m/s]（ベロシティ 0 … 1 で対数に）。遅く押すと弦の周期より長くかかるので、ほとんど鳴らない
 pub const HAMMER_SPEED_MIN: f32 = 0.05;
 pub const HAMMER_SPEED_MAX: f32 = 3.0;
-/// 端の動きのうち、弦の振動に移る割合（残りは指先の肉が吸う）。ハンマリングはピックより 6〜10 dB 弱いことに合わせた値
-pub const HAMMER_COUPLING: f32 = 0.35;
+/// 端の動きのうち、弦の振動に移る割合（残りは指先の肉が吸う）。ハンマリングはピックより 6〜10 dB 弱いことに合わせた値。
+/// ピックが指板と平行に押すようにし、Polar Sensitivity を 0.1 にしたとき（主に垂直を拾うピックアップでピックが 8 dB 下がった）、
+/// 0.35 から下げてピックとの差をそろえた
+pub const HAMMER_COUPLING: f32 = 0.15;
 /// 指先の肉がつぶれるあいだの時間 [s]（押し下げる時間にこれが足される）
 pub const HAMMER_FLESH_TIME: f32 = 1.0e-3;
 
@@ -113,6 +119,7 @@ pub fn hammer_depth(p: &Patch, from: f32, to: f32) -> f32 {
 impl Pluck {
     /// 指を緩める: フレットまで押し下げられていた弦（たわみ `depth` [m]）が、指先（駒から `x` [m]）の下から浮き上がる
     pub fn lift(depth: f32, x: f32, length: f32) -> Self {
+        let depth = depth * LIFT_COUPLING;
         Self {
             height: depth,
             alpha: (x / length).clamp(0.005, 0.98),

@@ -903,13 +903,14 @@ impl GuitarString {
 
     /// 弾く。先に `update` で今の弦長に合わせておくこと。
     /// ピックの先が弦の手前から進み始め、`step` のたびに接触を解く（鳴っている振動は消さない）。
-    /// アップではピックが逆に傾いて当たるので、水平方向の押し込みの向きが逆になる（§7.3）
+    /// ピックは指板と平行に動き、弦は傾いた面の法線の向きに押される（docs/DESIGN.md §4「ピックの押す向き」）:
+    /// 垂直（ボディ側）が sin θ、水平が cos θ。アップは逆の面で当たるので、両方の向きが逆になる（§7.3）
     pub fn pluck(&mut self, p: &Patch, velocity: f32, stroke: Stroke) {
         let l = self.length(p);
         let pluck = Pluck::new(p, velocity, l);
         let (sv, ch) = p.pick_angle.sin_cos();
-        let sv = if stroke == Stroke::Up { -sv } else { sv };
-        self.start_pick(pluck, [ch, sv], l);
+        let s = if stroke == Stroke::Up { -1.0 } else { 1.0 };
+        self.start_pick(pluck, [s * sv, s * ch], l);
     }
 
     /// ピックか指（`share` は押す向きの垂直・水平の成分）が弦に向かって動き始める
@@ -1688,8 +1689,9 @@ mod tests {
 
     #[test]
     fn flat_saddle_keeps_buzzing() {
-        // サドルを平らにすると（ジャワリ）、伸ばした音の後半まで明るさが残る
-        let p = Patch { hum: 0.0, ..Patch::default() };
+        // サドルを平らにすると（ジャワリ）、伸ばした音の後半まで明るさが残る。サドルに当たるのは垂直の成分だけなので、
+        // ボディへ向けて弾く（Pick Angle 90°。指板と平行に弾く既定の 20° では効きが弱い）
+        let p = Patch { hum: 0.0, pick_angle: std::f32::consts::FRAC_PI_2, ..Patch::default() };
         let flat = Patch { saddle_radius: 1.0, ..p };
         let a = play(&p, 4, 0, 0.8, 2.0);
         let b = play(&flat, 4, 0, 0.8, 2.0);

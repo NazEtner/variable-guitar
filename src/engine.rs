@@ -46,8 +46,10 @@ use std::collections::VecDeque;
 pub const BLOCK: usize = 32;
 /// ストロークが始まってからこれ以内に来たノートは、同じストロークに加える [s]
 const CHORD_WINDOW: f32 = 0.004;
-/// 出力の基準の大きさ（強く弾いて −10 dBFS 前後になるように）
-const OUTPUT_SCALE: f32 = 500.0;
+/// 出力の基準の大きさ（強く弾いて −10 dBFS 前後になるように。DI の 1.0 = 1 V）。
+/// ピックが指板と平行に押すようにし、Polar Sensitivity の既定を 0.25 → 0.1 にしたとき、主に垂直を拾うピックアップの出力が
+/// 約 8 dB 下がったので 500 から上げた（DESIGN §4）
+const OUTPUT_SCALE: f32 = 1250.0;
 /// コードフォームの辞書を引く音の数（§7.2）
 const CHORD_MIN_NOTES: usize = 3;
 /// Let Ring = 1 のとき、押さえている弦を奪うコスト [フレット相当]
@@ -1908,12 +1910,10 @@ mod tests {
 
     #[test]
     fn release_touch_stops_the_string_sooner() {
-        // G2（6 弦 3 フレット）を弾いてすぐ離す: 触れたまま止めると、30〜60 ms には 8 dB 以上静か
-        // （フレットの接触を入れる前は 10.8 dB。離した弦の振動を開放の長さにそのまま移すので、ナットに近い側が大きめに揺れ、
-        // 4 フレットに当たる分だけ止まりが遅い。DESIGN §3 の「まだのもの」）
+        // G2（6 弦 3 フレット）を弾いてすぐ離す: 触れたまま止めると、30〜60 ms には 10 dB 以上静か（11.5 dB）
         let plain = stop_profile(0.0, 43, 5, 0.15, &[(30, 60)])[0];
         let touch = stop_profile(1.0, 43, 5, 0.15, &[(30, 60)])[0];
-        assert!(touch < plain - 8.0, "{plain} {touch}");
+        assert!(touch < plain - 10.0, "{plain} {touch}");
     }
 
     #[test]
