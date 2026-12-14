@@ -88,9 +88,130 @@ pub fn decay_rate(p: &Patch, s: &StringProps, idx: usize, n: usize, f: f32, fret
     air + (internal + term) * spread
 }
 
+/// 指板の上のいちばん高いフレット（リリーフの凹みの端）
+pub const LAST_FRET: u8 = 22;
+/// ナットの溝の高さ（フレットの頂点の面から）[m]
+pub const NUT_HEIGHT: f32 = 0.25e-3;
+
+/// `fret` フレット（小数でもよい）の駒からの位置 [m]
+#[inline]
+pub fn fret_x(scale: f32, fret: f32) -> f32 {
+    scale * 2f32.powf(-fret / 12.0)
+}
+
+/// ネックのリリーフで、駒から `x` [m] のフレットの頂点がどれだけ下がっているか [m]（DESIGN §3）
+fn relief_depth(p: &Patch, x: f32) -> f32 {
+    let last = fret_x(p.scale, LAST_FRET as f32);
+    let s = ((p.scale - x) / (p.scale - last)).clamp(0.0, 1.0);
+    p.neck_relief * 4.0 * s * (1.0 - s)
+}
+
+/// 駒の上の弦の高さ [m]: 開放弦の 12 フレットでの隙間がちょうど Action になるように決める
+fn saddle_height(p: &Patch) -> f32 {
+    2.0 * (p.action - relief_depth(p, 0.5 * p.scale)) - NUT_HEIGHT
+}
+
+/// `cut` フレット（0 = 開放、小数でもよい）で切られた弦と、駒から `x` [m] にあるフレットの頂点との隙間 [m]。
+/// 弦は `cut` フレットの頂点（開放ならナットの溝）から駒まで直線に張られている
+pub fn fret_gap(p: &Patch, cut: f32, x: f32) -> f32 {
+    let h = saddle_height(p);
+    let (xe, he) = if cut <= 0.0 {
+        (p.scale, NUT_HEIGHT)
+    } else {
+        let xe = fret_x(p.scale, cut);
+        (xe, -relief_depth(p, xe))
+    };
+    he + (h - he) * (1.0 - x / xe) + relief_depth(p, x)
+}
+
+/// `fret` を押さえた弦が、そのフレットよりナット側（駒から `x` [m]）で開放のときより押し下げられている深さ [m]。
+/// 押さえた弦はナットの溝からそのフレットの頂点まで直線に張られている（指を緩めて浮き上がる量、DESIGN §7.7 の 3）
+pub fn pressed_depth(p: &Patch, fret: f32, x: f32) -> f32 {
+    let xf = fret_x(p.scale, fret);
+    let open = fret_gap(p, 0.0, x) - relief_depth(p, x);
+    let hf = -relief_depth(p, xf);
+    let pressed = hf + (NUT_HEIGHT - hf) * (x - xf) / (p.scale - xf).max(1e-6);
+    (open - pressed).max(0.0)
+}
+
+/// 押弦によるシャープとサドルの補正（Intonation）を合わせた周波数の比（DESIGN §3）。`pos` は押さえたフレット（0 なら 1）
+pub fn fretting_ratio(p: &Patch, s: &StringProps, pos: f32) -> f32 {
+    if pos <= 0.0 {
+        return 1.0;
+    }
+    let sharp = |f: f32| {
+        let xf = fret_x(p.scale, f);
+        let d = fret_gap(p, 0.0, xf).max(0.0);
+        let dl = 0.5 * d * d * (1.0 / (p.scale - xf).max(1e-4) + 1.0 / xf);
+        (1.0 + s.axial * dl / (p.scale * s.tension)).sqrt()
+    };
+    // 12 フレットのシャープを Intonation の割合だけ打ち消すように、駒を δ 下げる
+    let c = sharp(12.0).ln() * p.intonation.clamp(0.0, 1.0);
+    let e = (-c).exp();
+    let delta = p.scale * (e - 1.0) / (1.0 - 2.0 * e);
+    let xf = fret_x(p.scale, pos);
+    sharp(pos) * xf * (p.scale + delta) / ((xf + delta) * p.scale)
+}
+
+/// 弾性床の考え方での接触のばね [N/m] の係数（ヤング率 × これ × 接している幅）
+const CONTACT_FOUNDATION: f32 = 1e-3;
+/// フレット（洋白）のヤング率 [Pa]、頂の幅 [m]、臨界減衰に対する抵抗の比
+const FRET_YOUNGS: f32 = 130e9;
+pub const FRET_CROWN: f32 = 2e-3;
+pub const FRET_LOSS: f32 = 0.05;
+
+/// 幅 `width` [m] で接するときの接触のばね [N/m]
+pub fn contact_stiffness(youngs: f32, width: f32) -> f32 {
+    youngs * CONTACT_FOUNDATION * width
+}
+
+/// フレットの接触のばね [N/m]
+pub fn fret_stiffness() -> f32 {
+    contact_stiffness(FRET_YOUNGS, FRET_CROWN)
+}
+
+/// サドルの材質の損失（臨界減衰に対する抵抗の比）。柔らかいほど大きい（プラスチック 0.27、骨 0.1、鋼 0.02）
+pub fn saddle_loss(youngs: f32) -> f32 {
+    (0.1 * (youngs / 15e9).powf(-0.6)).clamp(0.005, 0.5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_is_the_gap_at_the_12th_fret() {
+        let p = Patch::default();
+        let g = fret_gap(&p, 0.0, fret_x(p.scale, 12.0));
+        assert!((g - p.action).abs() < 1e-6, "{g}");
+        // 押さえるほど次のフレットとの隙間は小さい（駒に近い側の直線が寝る）
+        let near = fret_gap(&p, 5.0, fret_x(p.scale, 6.0));
+        assert!(near > 0.0 && near < 0.5e-3, "{near}");
+    }
+
+    #[test]
+    fn fretting_sharp_and_intonation() {
+        let cents = |r: f32| 1200.0 * r.log2();
+        let raw = Patch { intonation: 0.0, ..Patch::default() };
+        let e4 = string_props(&raw, 0, hz(64));
+        let e2 = string_props(&raw, 5, hz(40));
+        // 12 フレットで 1 弦約 2 セント、6 弦約 5 セント（DESIGN §3 の見込み）
+        let c1 = cents(fretting_ratio(&raw, &e4, 12.0));
+        let c6 = cents(fretting_ratio(&raw, &e2, 12.0));
+        assert!((1.0..3.0).contains(&c1), "{c1}");
+        assert!((3.0..7.0).contains(&c6), "{c6}");
+        // Intonation 100 % では 12 フレットが合い、ほかのフレットも 4 セント以内
+        let p = Patch::default();
+        assert!(cents(fretting_ratio(&p, &e2, 12.0)).abs() < 0.01);
+        for f in [1.0, 3.0, 5.0, 7.0, 17.0, 22.0] {
+            let c = cents(fretting_ratio(&p, &e2, f));
+            // 12 フレットで合わせた補正は、ローフレットではナットの溝の高さの分だけ足りず、ハイフレットでは効きすぎる（実物も同じ）
+            assert!(c.abs() < 4.0, "fret {f}: {c}");
+        }
+        // 弦高 10 mm ではずっと大きくずれる
+        let high = Patch { action: 10e-3, intonation: 0.0, ..Patch::default() };
+        assert!(cents(fretting_ratio(&high, &e2, 12.0)) > 50.0);
+    }
 
     fn hz(note: u8) -> f32 {
         440.0 * 2f32.powf((note as f32 - 69.0) / 12.0)

@@ -38,6 +38,16 @@ pub struct VariableGuitarParams {
     pub neck_stiffness: FloatParam,
     #[id = "nmass"]
     pub neck_mass: FloatParam,
+    #[id = "action"]
+    pub action: FloatParam,
+    #[id = "relief"]
+    pub neck_relief: FloatParam,
+    #[id = "srad"]
+    pub saddle_radius: FloatParam,
+    #[id = "shard"]
+    pub saddle_hardness: FloatParam,
+    #[id = "inton"]
+    pub intonation: FloatParam,
 
     // --- ピック ---
     #[id = "pstiff"]
@@ -256,6 +266,11 @@ impl Default for VariableGuitarParams {
             body_mass: log_param("Body Mass", 1.0, 0.3, 5.0, "×", 2),
             neck_stiffness: log_param("Neck Stiffness", 12.0, 1.0, 150.0, " GPa", 1),
             neck_mass: log_param("Neck Mass", 1.0, 0.3, 5.0, "×", 2),
+            action: log_param("Action", 1.8, 0.05, 10.0, " mm", 2),
+            neck_relief: lin_param("Neck Relief", 0.25, 0.0, 1.0, " mm", 2),
+            saddle_radius: log_param("Saddle Radius", 2.0, 0.1, 1000.0, " mm", 1),
+            saddle_hardness: log_param("Saddle Hardness", 200.0, 1.0, 1000.0, " GPa", 0),
+            intonation: lin_param("Intonation", 100.0, 0.0, 100.0, " %", 0),
 
             pick_stiffness: log_param("Pick Stiffness", 2e4, 1e3, 1e6, " N/m", 0),
             pick_edge: log_param("Pick Edge", 2.0, 0.2, 15.0, " mm", 1),
@@ -376,6 +391,11 @@ impl VariableGuitarParams {
             body_mass: self.body_mass.value(),
             neck_stiffness: self.neck_stiffness.value() * 1e9,
             neck_mass: self.neck_mass.value(),
+            action: self.action.value() * 1e-3,
+            neck_relief: self.neck_relief.value() * 1e-3,
+            saddle_radius: self.saddle_radius.value() * 1e-3,
+            saddle_youngs: self.saddle_hardness.value() * 1e9,
+            intonation: self.intonation.value() * 0.01,
 
             pick_stiffness: self.pick_stiffness.value(),
             pick_edge: self.pick_edge.value() * 1e-3,

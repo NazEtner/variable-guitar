@@ -11,6 +11,7 @@
 //! 接触は string.rs が `Touch` と同じく陰的に解く。
 
 use crate::patch::Patch;
+use crate::physics;
 
 /// 既定のピック（0.7 mm ナイロン）の剛性 [N/m] と、そのときピックが離れるのにかかる時間 [s]
 const REF_STIFFNESS: f32 = 2e4;
@@ -29,7 +30,7 @@ const GAP_RATIO: f32 = 0.25;
 /// 接触の抵抗（ピックと指、弦の特性インピーダンス √(Tμ) の倍数）
 pub const PICK_DAMPING: f32 = 1.0;
 /// これだけ押しても深さに届かなければ離す [s]
-pub const MAX_CONTACT_TIME: f32 = 0.05;
+const MAX_CONTACT_TIME: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pluck {
@@ -47,6 +48,8 @@ pub struct Pluck {
     pub gap: f32,
     /// ピックの剛性 [N/m]
     pub stiffness: f32,
+    /// これだけ押しても深さに届かなければ離す [s]
+    pub max_time: f32,
 }
 
 impl Pluck {
@@ -59,7 +62,16 @@ impl Pluck {
             REF_RELEASE_TIME * (REF_STIFFNESS / p.pick_stiffness).sqrt() * (1.6 - 0.8 * v);
         let speed = height / (PUSH_TIME * (0.7 + 0.6 * v));
         let gap = GAP_RATIO * height;
-        Self { height, alpha, edge: p.pick_edge, release_time, speed, gap, stiffness: p.pick_stiffness }
+        Self {
+            height,
+            alpha,
+            edge: p.pick_edge,
+            release_time,
+            speed,
+            gap,
+            stiffness: p.pick_stiffness,
+            max_time: MAX_CONTACT_TIME,
+        }
     }
 }
 
@@ -81,9 +93,7 @@ pub const FINGER_BEHIND_FRET: f32 = 0.008;
 /// プリングで指が弦を引く向き（垂直から測った角度 [rad]。指板と平行に近い）
 pub const PULL_ANGLE: f32 = 1.2;
 
-/// ハンマリング（§7.4）: 12 フレットでの弦高 [m]（DESIGN §3 の既定値。弦が押し下げられる深さを決める）
-pub const ACTION_12: f32 = 1.8e-3;
-/// 指の速さ [m/s]（ベロシティ 0 … 1 で対数に）。遅く押すと弦の周期より長くかかるので、ほとんど鳴らない
+/// ハンマリング（§7.4）: 指の速さ [m/s]（ベロシティ 0 … 1 で対数に）。遅く押すと弦の周期より長くかかるので、ほとんど鳴らない
 pub const HAMMER_SPEED_MIN: f32 = 0.05;
 pub const HAMMER_SPEED_MAX: f32 = 3.0;
 /// 端の動きのうち、弦の振動に移る割合（残りは指先の肉が吸う）。ハンマリングはピックより 6〜10 dB 弱いことに合わせた値
@@ -91,10 +101,13 @@ pub const HAMMER_COUPLING: f32 = 0.35;
 /// 指先の肉がつぶれるあいだの時間 [s]（押し下げる時間にこれが足される）
 pub const HAMMER_FLESH_TIME: f32 = 1.0e-3;
 
-/// ハンマリングで弦が押し下げられる深さ [m]: `from` フレットで切られた弦の、`to` フレットの線の上での高さ。
-/// 弦は `from`（開放ならナット）から駒まで、駒で 12 フレットの弦高の 2 倍の高さまで直線に上がっていく
-pub fn hammer_depth(from: f32, to: f32) -> f32 {
-    2.0 * ACTION_12 * (1.0 - 2f32.powf(-(to - from).max(0.0) / 12.0))
+/// ハンマリングで弦が押し下げられる深さ [m]: `from` フレット（開放ならナット）で切られた弦の、`to` フレットの上での高さ。
+/// 弦高とネックのリリーフから決まる（DESIGN §3 の指板の形）
+pub fn hammer_depth(p: &Patch, from: f32, to: f32) -> f32 {
+    if to <= from {
+        return 0.0;
+    }
+    physics::fret_gap(p, from, physics::fret_x(p.scale, to)).max(0.0)
 }
 
 impl Pluck {
@@ -108,6 +121,8 @@ impl Pluck {
             speed: depth / LIFT_PUSH_TIME,
             gap: 0.0,
             stiffness: FINGER_STIFFNESS,
+            // 指は離れていくので、弦がフレットに遮られて深さに届かなくても押し続けない
+            max_time: 2.0 * LIFT_PUSH_TIME,
         }
     }
 
@@ -123,6 +138,7 @@ impl Pluck {
             speed: height / FINGER_PUSH_TIME,
             gap: GAP_RATIO * height,
             stiffness: FINGER_STIFFNESS,
+            max_time: MAX_CONTACT_TIME,
         }
     }
 }

@@ -26,6 +26,10 @@
 //! ピック（excite.rs の `Pluck`）も同じく接触点として陰的に解く。弦の静止位置の手前から進んでくるピックの先が
 //! 弦を押し、押し込みの深さに届いたら力を余弦の形で抜いて離す（docs/DESIGN.md §4）。
 //!
+//! フレットとサドル（docs/DESIGN.md §3）は、垂直偏波の正の向き（ボディ側）に隙間 g だけ離れた片側の障壁の点として置く。
+//! 食い込み δ のポテンシャル K max(δ, 0)²/2 の差分商で力を決め（エネルギーを保つ）、点ごとにニュートン法で解いて
+//! すぐモードに返す。ブロックの頭（`begin_block`）で振幅の上限が隙間に届く点だけを選んでおく。
+//!
 //! 端の速度の変化 Δẇ はモードの速度に足す。Δẇ は弦の力に、弦の力は Δẇ に即座に効くので、
 //! 両者は body.rs で連立させて解く。そのため弦は、Δẇ が力をどれだけ動かすかの係数
 //! （`Coupling`）をブロックごとに渡し、解いた Δẇ は次のサンプルの頭でモードに足す。
@@ -35,12 +39,12 @@ use std::f32::consts::TAU;
 
 use crate::excite::{
     hammer_depth, Pluck, Touch, FINGER_BEHIND_FRET, HAMMER_COUPLING, HAMMER_FLESH_TIME, HAMMER_SPEED_MAX, HAMMER_SPEED_MIN, LEFT_MUTE_POINTS,
-    MAX_CONTACT_TIME, PALM_POINTS, PICK_DAMPING, PULL_ANGLE,
+    PALM_POINTS, PICK_DAMPING, PULL_ANGLE,
 };
 use crate::pickup::sinc;
 use crate::patch::Patch;
 use crate::perform::stroke::Stroke;
-use crate::physics::{self, StringProps, OPEN_NOTES};
+use crate::physics::{self, StringProps, FRET_LOSS, LAST_FRET, OPEN_NOTES};
 use crate::util::rng::hash_bipolar;
 use crate::pickup::{self, Flux};
 
@@ -77,6 +81,20 @@ const SLIDE_GLIDE: f32 = 0.002;
 
 /// 偏波（0 = 垂直、1 = 水平）
 const POLS: usize = 2;
+
+/// サドル（DESIGN §3）: 弦が当たりうる範囲を見積もるときの弦の傾きの上限、範囲の上限（弦長に対する比）、点の最大数
+const SADDLE_SLOPE: f32 = 0.05;
+const SADDLE_SPAN: f32 = 0.15;
+const MAX_SADDLE_POINTS: usize = 16;
+/// フレットとサドルの接触点の最大数
+const MAX_CONTACTS: usize = LAST_FRET as usize + MAX_SADDLE_POINTS;
+/// ブロックの頭で見積もる変位の上限に掛ける余裕（ブロックの途中で駒・ネックから入る分）
+const CONTACT_MARGIN: f32 = 1.2;
+/// ピックが動いているあいだ、押し込みの深さに掛けて変位の上限に足す
+const PICK_REACH: f32 = 1.5;
+/// 2 点以上が当たっているとき、接触の力を解き直す最大の回数と、やめる目安（力の変化 / 力）
+const CONTACT_SWEEPS: usize = 8;
+const CONTACT_TOL: f32 = 1e-3;
 
 /// 弦に触れるもの（左手、右手の手のひら）
 pub const TOUCH_LEFT: usize = 0;
@@ -224,6 +242,26 @@ pub struct GuitarString {
     /// 弦の特性インピーダンス √(Tμ)
     impedance: f32,
     fs: f32,
+    /// 今の弦長 [m]
+    len: f32,
+
+    /// フレットとサドルの接触点: 位置（駒から [m]）、隙間 [m]、ばね [N/m]、臨界減衰に対する抵抗の比、モードの形
+    cx: [f32; MAX_CONTACTS],
+    cgap: [f32; MAX_CONTACTS],
+    ck: [f32; MAX_CONTACTS],
+    closs: [f32; MAX_CONTACTS],
+    cphi: Vec<[f32; MAX_MODES]>,
+    n_contacts: usize,
+    /// このブロックで調べる点と、その点の c（力 → 次のサンプルの変位の変化）、抵抗 [N·s/m]
+    cand: [usize; MAX_CONTACTS],
+    cc: [f32; MAX_CONTACTS],
+    cr: [f32; MAX_CONTACTS],
+    n_cand: usize,
+    /// 点ごとの 1 サンプル前の食い込み [m]（前のサンプルで調べていなければ NaN）
+    cprev: [f32; MAX_CONTACTS],
+    /// 接触の力が出たサンプル数（テスト用）
+    #[cfg(test)]
+    hits: u32,
 }
 
 impl GuitarString {
@@ -276,6 +314,20 @@ impl GuitarString {
             pick_n: usize::MAX,
             impedance: 0.0,
             fs: 48_000.0,
+            len: 0.0,
+            cx: [0.0; MAX_CONTACTS],
+            cgap: [0.0; MAX_CONTACTS],
+            ck: [0.0; MAX_CONTACTS],
+            closs: [0.0; MAX_CONTACTS],
+            cphi: vec![[0.0; MAX_MODES]; MAX_CONTACTS],
+            n_contacts: 0,
+            cand: [0; MAX_CONTACTS],
+            cc: [0.0; MAX_CONTACTS],
+            cr: [0.0; MAX_CONTACTS],
+            n_cand: 0,
+            cprev: [f32::NAN; MAX_CONTACTS],
+            #[cfg(test)]
+            hits: 0,
         }
     }
 
@@ -305,7 +357,8 @@ impl GuitarString {
     /// （端の動きは駒やネックの動きと同じくモードへの強制として入る）。指が速いほど短い時間で押し下げるので明るく大きい。
     /// 次の `update` で弦長が変わる
     pub fn hammer(&mut self, fret: u8, velocity: f32, fs: f32) {
-        let depth = hammer_depth(self.pos, fret as f32);
+        let p = self.inputs.map(|i| i.patch).unwrap_or_default();
+        let depth = hammer_depth(&p, self.pos, fret as f32);
         self.set_fret(fret);
         let speed = HAMMER_SPEED_MIN * (HAMMER_SPEED_MAX / HAMMER_SPEED_MIN).powf(velocity.clamp(0.0, 1.0));
         let time = depth / speed + HAMMER_FLESH_TIME;
@@ -367,7 +420,7 @@ impl GuitarString {
     pub fn lift_off(&mut self, p: &Patch, from: u8) {
         let l = self.length(p);
         let x = p.scale * 2f32.powf(-(from as f32) / 12.0) + FINGER_BEHIND_FRET;
-        let depth = hammer_depth(0.0, from as f32);
+        let depth = physics::pressed_depth(p, from as f32, x);
         self.start_pick(Pluck::lift(depth, x.min(l), l), [1.0, 0.0], l);
     }
 
@@ -393,6 +446,7 @@ impl GuitarString {
         self.strike = None;
         self.slide = None;
         self.vib = 1.0;
+        self.n_cand = 0;
     }
 
     fn length(&self, p: &Patch) -> f32 {
@@ -420,7 +474,8 @@ impl GuitarString {
         let l = self.length(p);
         // ベンドは張力を上げる。曲げ剛性はそのままなので B は張力に反比例して下がる
         let bend_ratio = 2f32.powf(bend / 12.0);
-        let f0 = f_open * p.scale / l * bend_ratio;
+        // 押弦で弦が伸びた分のシャープと、サドルの位置の補正（DESIGN §3）
+        let f0 = f_open * p.scale / l * bend_ratio * physics::fretting_ratio(p, &s, self.pos);
         let b = s.b_open * (p.scale / l).powi(2) / (bend_ratio * bend_ratio);
         let fretted = self.pos > 0.0;
         let release_rate = if self.released { 6.91 / p.release.max(1e-3) } else { 0.0 };
@@ -493,6 +548,7 @@ impl GuitarString {
         self.n_modes = n_modes;
         self.n_live = self.n_live.min(n_modes);
         self.update_touch(&s, tension, l, fs);
+        self.update_contacts(p, l);
         // set_mode は張力変調のない角度を書いたので、掛け直す
         self.tm_applied = 1.0;
         self.modulate_tension(p.tension_mod);
@@ -571,6 +627,207 @@ impl GuitarString {
                 self.tk[p] = t.stiffness / np as f32;
                 self.td[p] = t.damping / np as f32 * z + self.tk[p] / fs;
                 self.n_points += 1;
+            }
+        }
+    }
+
+    /// フレットとサドルの接触点を置き直す（DESIGN §3）
+    fn update_contacts(&mut self, p: &Patch, l: f32) {
+        self.len = l;
+        self.n_contacts = 0;
+        self.n_cand = 0;
+        self.cprev = [f32::NAN; MAX_CONTACTS];
+        let n = self.n_modes;
+        if n == 0 {
+            return;
+        }
+        // サドル: 当たりうる範囲がいちばん高いモードの半波長より短ければ、ただの固定端
+        let span = (2.0 * p.saddle_radius * SADDLE_SLOPE).min(SADDLE_SPAN * l);
+        let min_step = l / (2.0 * n as f32);
+        if span >= min_step {
+            // 駒に近いほど細かく並べる（x_j = span·(j/J)²）。弦の傾きが小さくなっても、駒のすぐ近くの点はかすめ続ける
+            let loss = physics::saddle_loss(p.saddle_youngs);
+            let m = MAX_SADDLE_POINTS as f32;
+            for j in 1..=MAX_SADDLE_POINTS {
+                let x = span * (j as f32 / m).powi(2);
+                // その点が受け持つ幅
+                let width = span * (2 * j - 1) as f32 / (m * m);
+                let k = physics::contact_stiffness(p.saddle_youngs, width);
+                self.push_contact(x, x * x / (2.0 * p.saddle_radius), k, loss, l, n);
+            }
+        }
+        // 押さえたフレットより駒側のフレット。左手が触れていれば、それよりナット側は指が押さえていてほとんど動かないので調べない
+        // （離した弦の振動は状態ごと開放の長さに移るので、調べるとナットの近くで弦が大きく動いたことになる）
+        let k = physics::fret_stiffness();
+        let limit = self.touches[TOUCH_LEFT].map_or(l, |t| t.x - 0.5 * t.width);
+        for f in (self.pos.floor() as u8 + 1)..=LAST_FRET {
+            let x = physics::fret_x(p.scale, f as f32);
+            if x < l * 0.999 && x < limit {
+                self.push_contact(x, physics::fret_gap(p, self.pos, x).max(0.0), k, FRET_LOSS, l, n);
+            }
+        }
+    }
+
+    fn push_contact(&mut self, x: f32, gap: f32, k: f32, loss: f32, l: f32, n: usize) {
+        let i = self.n_contacts;
+        self.cx[i] = x;
+        self.cgap[i] = gap;
+        self.ck[i] = k;
+        self.closs[i] = loss;
+        for m in 0..n {
+            self.cphi[i][m] = ((m + 1) as f32 * std::f32::consts::PI * x / l).sin();
+        }
+        self.n_contacts += 1;
+    }
+
+    /// ブロックの頭で呼ぶ（`coupling` より前、弾いたあと）。垂直偏波の振幅から、どの点でも超えない変位の上限
+    /// |y(x)| ≤ Σ|z_n| と |y(x)| ≤ min(x, l − x) Σ k_n |z_n| を求め、隙間に届きうる接触点だけを選ぶ。
+    /// 選んだ点があれば、ビリつきが高いモードに逃げるので全部のモードを計算する
+    pub fn begin_block(&mut self) {
+        self.n_cand = 0;
+        if self.n_contacts == 0 || self.n_live == 0 {
+            self.cprev = [f32::NAN; MAX_CONTACTS];
+            return;
+        }
+        let l = self.len;
+        let (mut s0, mut s1) = (0.0f32, 0.0f32);
+        let mut amp = [0.0f32; MAX_MODES];
+        for k in 0..self.n_live {
+            let a = self.zr[0][k].hypot(self.zi[0][k]);
+            amp[k] = a;
+            s0 += a;
+            s1 += (k + 1) as f32 * a;
+        }
+        s1 *= std::f32::consts::PI / l;
+        let s0_modes = s0;
+        if let Some(pk) = self.pick {
+            let h = PICK_REACH * pk.pluck.height * pk.share[0].abs();
+            let a = pk.pluck.alpha.min(1.0 - pk.pluck.alpha).max(1e-3);
+            s0 += h;
+            s1 += h / (a * l);
+        }
+        let all = self.strike.is_some();
+        let extra = s0 - s0_modes;
+        s0 *= CONTACT_MARGIN;
+        s1 *= CONTACT_MARGIN;
+        for i in 0..self.n_contacts {
+            let x = self.cx[i];
+            let gap = self.cgap[i];
+            let mut hit = all || s0.min(x.min(l - x) * s1) >= gap;
+            if hit && !all {
+                // 安い上限を通った点だけ、その点のモードの形で測った上限 Σ|φ_n(x)| |z_n| で絞る
+                let phi = &self.cphi[i][..self.n_live];
+                let b: f32 = phi.iter().zip(&amp[..self.n_live]).map(|(f, a)| f.abs() * a).sum();
+                hit = (b + extra) * CONTACT_MARGIN >= gap;
+            }
+            if hit {
+                self.cand[self.n_cand] = i;
+                self.n_cand += 1;
+            } else {
+                // このブロックでは調べないので、次に調べるときの 1 サンプル前の食い込みは速度から見積もる
+                self.cprev[i] = f32::NAN;
+            }
+        }
+        if self.n_cand == 0 {
+            return;
+        }
+        self.n_live = self.n_modes;
+        let n = self.n_live;
+        let dt = 1.0 / self.fs;
+        for c in 0..self.n_cand {
+            let i = self.cand[c];
+            let phi = &self.cphi[i][..n];
+            let mut cc = 0.0;
+            for k in 0..n {
+                // 力の kick（Im z に −ta·φ·F）をモードを 1 サンプル回すと、変位は pi·tgain/w·φ·F 動く
+                let w = self.omega[0][k] * self.fs;
+                if w > 0.0 {
+                    cc += phi[k] * phi[k] * self.pi[0][k] * self.tgain / w;
+                }
+            }
+            self.cc[c] = cc;
+            // 臨界減衰の η 倍（モードを打ち切った弦の、その点での有効質量 m ≈ dt²/c）
+            self.cr[c] = if cc > 0.0 { self.closs[i] * 2.0 * (self.ck[i] / cc).sqrt() * dt } else { 0.0 };
+        }
+    }
+
+    /// フレットとサドルの接触を解いて、垂直偏波のモードの速度に返す（1 サンプル分）。
+    ///
+    /// 次のサンプルの食い込み r は、モードを 1 サンプル回した位置（力がなければ a）から、力 F の分 c·F だけ戻る
+    /// （c = Σ φ² · 2/(μl) · sin(ωdt)/ω。モードを正確に回すので、y + dt·v で見積もるより高いモードで狂わない）。
+    /// 点ごとの力は、ほかの点の今の力を見て解き直す（ガウス・ザイデル）。2 点以上が当たっていれば、
+    /// 力が落ち着くまで `CONTACT_SWEEPS` 回まで繰り返す（サドルの点は近く、1 回では互いの押し返しを見落としてエネルギーが増える）
+    #[inline]
+    fn apply_contacts(&mut self, n: usize) {
+        let dt = 1.0 / self.fs;
+        let nc = self.n_cand;
+        let mut q = [0.0f32; MAX_CONTACTS];
+        let mut a = [0.0f32; MAX_CONTACTS];
+        let mut f = [0.0f32; MAX_CONTACTS];
+        let mut any = false;
+        for c in 0..nc {
+            let i = self.cand[c];
+            let phi = &self.cphi[i][..n];
+            let (zr, zi) = (&self.zr[0][..n], &self.zi[0][..n]);
+            let (pr, pi) = (&self.pr[0][..n], &self.pi[0][..n]);
+            let (mut y, mut next) = (0.0, 0.0);
+            for k in 0..n {
+                y += phi[k] * zr[k];
+                next += phi[k] * (pr[k] * zr[k] - pi[k] * zi[k]);
+            }
+            let d = y - self.cgap[i];
+            a[c] = next - self.cgap[i];
+            // 1 サンプル前の食い込み（前のサンプルで調べていなければ、今と次から外挿する）
+            let prev = self.cprev[i];
+            q[c] = if prev.is_finite() { prev } else { 2.0 * d - a[c] };
+            self.cprev[i] = d;
+            any |= a[c] > 0.0 || q[c] > 0.0;
+        }
+        if !any {
+            return;
+        }
+        for sweep in 0..CONTACT_SWEEPS {
+            let mut moved = 0.0f32;
+            let mut total = 0.0f32;
+            let mut pushing = 0;
+            for c in 0..nc {
+                let i = self.cand[c];
+                let cc = self.cc[c];
+                if sweep > 0 || pushing > 0 {
+                    // ほかの点の力を受けたあとの、次のサンプルの位置（自分の今の力の分は足し戻す）
+                    let phi = &self.cphi[i][..n];
+                    let (zr, zi) = (&self.zr[0][..n], &self.zi[0][..n]);
+                    let (pr, pi) = (&self.pr[0][..n], &self.pi[0][..n]);
+                    let next: f32 = (0..n).map(|k| phi[k] * (pr[k] * zr[k] - pi[k] * zi[k])).sum();
+                    a[c] = next - self.cgap[i] + cc * f[c];
+                }
+                let mut fc = contact_force(a[c], q[c], cc, self.ck[i]);
+                if fc > 0.0 {
+                    // 食い込んでいるあいだの材質の損失（速度は前後のサンプルの差分）
+                    let r = self.cr[c] / (2.0 * dt);
+                    let rr = a[c] - cc * fc;
+                    fc = (fc + r * (rr - q[c]) / (1.0 + r * cc)).max(0.0);
+                    pushing += 1;
+                }
+                let df = fc - f[c];
+                if df == 0.0 {
+                    continue;
+                }
+                f[c] = fc;
+                moved = moved.max(df.abs());
+                total = total.max(fc);
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                // 障壁は弦を負の向き（ボディから離れる向き）に押す
+                let phi = &self.cphi[i][..n];
+                for k in 0..n {
+                    self.zi[0][k] -= self.ta[0][k] * phi[k] * df;
+                }
+            }
+            if pushing <= 1 && sweep == 0 || moved <= CONTACT_TOL * total {
+                break;
             }
         }
     }
@@ -718,7 +975,7 @@ impl GuitarString {
                 if pick.tip > y {
                     f = ((pl.stiffness * (pick.tip - y) + r * pl.speed - d * v) / (1.0 + d * self.pick_g)).max(0.0);
                 }
-                if (f > 0.0 && y >= pl.height) || pick.elapsed > MAX_CONTACT_TIME {
+                if (f > 0.0 && y >= pl.height) || pick.elapsed > pl.max_time {
                     pick.phase = PickPhase::Releasing { t: 0.0, force: f };
                 }
                 f
@@ -765,6 +1022,9 @@ impl GuitarString {
         }
         if self.pick.is_some() {
             self.apply_pick(n);
+        }
+        if self.n_cand > 0 {
+            self.apply_contacts(n);
         }
         if self.strike.is_some() {
             self.apply_strike(n);
@@ -893,6 +1153,41 @@ impl GuitarString {
         }
         0
     }
+}
+
+/// 片側の障壁の力（DESIGN §3）: ポテンシャル Φ(δ) = K max(δ, 0)²/2 の、1 サンプル前の食い込み `q` と
+/// このサンプルの終わりの食い込み r = a − c·F のあいだの差分商 F = (Φ(r) − Φ(q)) / (r − q) を解く
+/// （`a` は力がないときの r、`c` = dt·G は力が r をどれだけ戻すか）。当たって離れるまでにばねがエネルギーを作らない。
+///
+/// F = (a − r)/c と置くと、左辺は r について減り、差分商は増えるので根は 1 つ。r と q の符号で場合を分けると
+/// どれも 2 次以下の式になるので、閉じた形で解く（桁落ちしないよう、引き算になる解の公式は分子を有理化する）
+fn contact_force(a: f32, q: f32, c: f32, k: f32) -> f32 {
+    if c <= 0.0 || (a <= 0.0 && q <= 0.0) {
+        return 0.0;
+    }
+    let ck = c * k;
+    let r = if q > 0.0 {
+        // r > 0: (a − r)/c = K (r + q)/2
+        let r1 = (a - 0.5 * ck * q) / (1.0 + 0.5 * ck);
+        if r1 > 0.0 {
+            r1
+        } else {
+            // r ≤ 0: (a − r)(q − r) = cK q²/2 の小さいほうの根
+            let disc = ((a - q) * (a - q) + 2.0 * ck * q * q).sqrt();
+            let num = a * q - 0.5 * ck * q * q;
+            2.0 * num / ((a + q) + disc)
+        }
+    } else {
+        // q ≤ 0 < r: (2 + cK) r² − 2(a + q) r + 2aq = 0 の正の根
+        let b = a + q;
+        let disc = (b * b - 2.0 * a * q * (2.0 + ck)).max(0.0).sqrt();
+        if b >= 0.0 {
+            (b + disc) / (2.0 + ck)
+        } else {
+            2.0 * a * q / (b - disc)
+        }
+    };
+    ((a - r) / c).max(0.0)
 }
 
 /// 小さな正方行列（左上の `n` × `n`）の逆行列（部分ピボットのガウス・ジョルダン）
@@ -1318,5 +1613,101 @@ mod tests {
         assert!(peak > 0.0);
         let early = out[..4800].iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(peak < early, "decays");
+    }
+
+    /// 弦 `idx` の `fret` を弾いて `secs` 秒の出力（接触の点を選ぶ `begin_block` も呼ぶ）
+    fn play(p: &Patch, idx: usize, fret: u8, velocity: f32, secs: f32) -> Vec<f32> {
+        play_hits(p, idx, fret, velocity, secs).0
+    }
+
+    /// `play` の出力と、接触の力が出たサンプル数
+    fn play_hits(p: &Patch, idx: usize, fret: u8, velocity: f32, secs: f32) -> (Vec<f32>, u32) {
+        let fs = 48_000.0;
+        let mut s = GuitarString::new(idx);
+        s.set_fret(fret);
+        s.update(p, 0.0, fs);
+        s.pluck(p, velocity, Stroke::Down);
+        let mut out = Vec::new();
+        for _ in 0..(secs * fs / 32.0) as usize {
+            s.update(p, 0.0, fs);
+            s.begin_block();
+            for _ in 0..32 {
+                let y = s.step().0;
+                assert!(y.is_finite());
+                out.push(y);
+            }
+            s.end_block();
+        }
+        (out, s.hits)
+    }
+
+    #[test]
+    fn barrier_returns_the_energy_it_takes() {
+        // 点の質量 m が速さ 1 m/s で障壁に当たって跳ね返る。どれだけ硬くても速さを保つ
+        let (dt, m) = (1.0 / 48_000.0, 2e-5);
+        let g = dt / m;
+        for k in [1e3, 1e5, 1e7, 1e9] {
+            let (mut y, mut v) = (-1e-4f32, 1.0f32);
+            let mut touched = false;
+            for _ in 0..2000 {
+                let f = contact_force(y + dt * v, y - dt * v, dt * g, k);
+                touched |= f > 0.0;
+                v -= g * f;
+                y += dt * v;
+                if touched && y < -1e-4 {
+                    break;
+                }
+            }
+            assert!(touched && (v + 1.0).abs() < 0.02, "K = {k}: v = {v}");
+        }
+    }
+
+    #[test]
+    fn default_action_does_not_touch_an_open_string() {
+        // 既定の弦高では、強めに弾いた開放弦はフレットに当たらない
+        let p = Patch::default();
+        for idx in 0..6 {
+            assert_eq!(play_hits(&p, idx, 0, 0.8, 0.5).1, 0, "string {idx}");
+        }
+    }
+
+    #[test]
+    fn low_action_buzzes() {
+        // 弦高 0.15 mm・リリーフなしで 5 弦開放を強く弾くと、フレットに当たって鳴っているあいだずっと明るい
+        let p = Patch { hum: 0.0, ..Patch::default() };
+        let low = Patch { action: 0.15e-3, neck_relief: 0.0, ..p };
+        let a = play(&p, 4, 0, 1.0, 1.0);
+        let (b, hits) = play_hits(&low, 4, 0, 1.0, 1.0);
+        assert!(hits > 100, "{hits}");
+        let (ba, bb) = (brightness(&a[24_000..]), brightness(&b[24_000..]));
+        assert!(bb > ba * 1.2, "{ba} {bb}");
+        // ビリつきは弦のエネルギーを奪う
+        let e = |x: &[f32]| x[24_000..].iter().map(|v| v * v).sum::<f32>();
+        assert!(e(&b) < e(&a), "{} {}", e(&a), e(&b));
+    }
+
+    #[test]
+    fn flat_saddle_keeps_buzzing() {
+        // サドルを平らにすると（ジャワリ）、伸ばした音の後半まで明るさが残る
+        let p = Patch { hum: 0.0, ..Patch::default() };
+        let flat = Patch { saddle_radius: 1.0, ..p };
+        let a = play(&p, 4, 0, 0.8, 2.0);
+        let b = play(&flat, 4, 0, 0.8, 2.0);
+        let (ba, bb) = (brightness(&a[48_000..]), brightness(&b[48_000..]));
+        assert!(bb > ba * 1.3, "{ba} {bb}");
+        // 柔らかいサドルはビリつきが暗い
+        let soft = play(&Patch { saddle_youngs: 2e9, ..flat }, 4, 0, 0.8, 2.0);
+        assert!(brightness(&soft[48_000..]) < bb * 0.9, "{} {bb}", brightness(&soft[48_000..]));
+    }
+
+    #[test]
+    fn extreme_contact_stays_finite() {
+        // 弦がフレットに載るほど低く、サドルも最も硬く平らにしても発散せず、減衰していく
+        let p = Patch { action: 0.05e-3, neck_relief: 0.0, saddle_radius: 1.0, saddle_youngs: 1e12, ..Patch::default() };
+        for (idx, fret) in [(0, 0), (5, 0), (2, 7)] {
+            let out = play(&p, idx, fret, 1.0, 1.0);
+            let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(peak(&out[38_400..]) < peak(&out[..9600]), "string {idx}");
+        }
     }
 }

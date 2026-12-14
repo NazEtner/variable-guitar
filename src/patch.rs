@@ -33,6 +33,16 @@ pub struct Patch {
     pub neck_stiffness: f32,
     /// ネックの質量の倍率
     pub neck_mass: f32,
+    /// 開放弦の 12 フレットでの弦とフレットの隙間 [m]
+    pub action: f32,
+    /// ネックのリリーフ（いちばん深いところ）[m]
+    pub neck_relief: f32,
+    /// サドルの曲率半径 [m]（小さいとただの固定端、大きいとジャワリ）
+    pub saddle_radius: f32,
+    /// サドルのヤング率 [Pa]（接触のばねと損失を決める）
+    pub saddle_youngs: f32,
+    /// 押弦によるシャープを 12 フレットで打ち消す割合（0 … 1）
+    pub intonation: f32,
 
     // --- ピック（§4）---
     /// ピックの剛性 [N/m]
@@ -197,6 +207,11 @@ impl Default for Patch {
             body_mass: 1.0,
             neck_stiffness: 12e9,
             neck_mass: 1.0,
+            action: 1.8e-3,
+            neck_relief: 0.25e-3,
+            saddle_radius: 2e-3,
+            saddle_youngs: 200e9,
+            intonation: 1.0,
 
             pick_stiffness: 2e4,
             pick_edge: 2e-3,
@@ -298,6 +313,12 @@ impl Patch {
             internal_loss: self.internal_loss,
             // 駒の抵抗分は弦の損失に効く
             bridge_mobility: self.bridge_mobility,
+            // 指板とサドルの形は接触の点と押弦の音程に効く
+            action: self.action,
+            neck_relief: self.neck_relief,
+            saddle_radius: self.saddle_radius,
+            saddle_youngs: self.saddle_youngs,
+            intonation: self.intonation,
             bridge_pos: self.bridge_pos,
             neck_pos: self.neck_pos,
             pickup_mix: self.pickup_mix,

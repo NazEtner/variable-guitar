@@ -3,7 +3,7 @@
 弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
 設計は [docs/DESIGN.md](docs/DESIGN.md)。
 
-## 今できること（DESIGN §10 の 1〜4・6 と 7 の一部）
+## 今できること（DESIGN §10 の 1〜6 と 7 の一部）
 
 - 6 本の弦のモーダル合成（2 偏波、最大 256 モード）。ゲージ・密度・ヤング率から張力と剛性を求め、音高は保つ
 - 張力変調（強く弾いた直後に音程が少し高く、減衰とともに落ちる。Tension Mod で 0〜4 倍）
@@ -34,6 +34,10 @@
   ストロークのタイミングの揺らぎが遅れる向きだけから拍をはさむようになり、キーボードでばらけて届いた和音（30 ms まで）をひとつのコードフォームにまとめ、
   ゴーストストロークを格子の時刻に遅れずに入れる。0 ならこれまでとビット単位で同じ
 - ピッチベンド
+- フレットとサドルの接触（§3）: 押さえたフレットより駒側のフレットに弦が当たってビリつく（Action・Neck Relief）。
+  既定の弦高でも、押さえた低音弦を強く弾くと隣のフレットに当たる。Saddle Radius を大きくするとサドルの上でビリつき（ジャワリ）、
+  Saddle Hardness が低いほど暗い。接触はエネルギーを保つ離散化で解くので、どれだけ硬く・低くしても発散しない。
+  押さえると弦が伸びて少しシャープになり、Intonation（既定 100 %）で 12 フレットが合うよう駒の位置を補正する
 - 駒（ボディ 16 モード）とネック（8 モード）を通した弦どうし・偏波どうしの結合（陰的に解く）。フレットごとのデッドスポット
 - 内蔵アンプ（§13）: 12AX7 の段（Koren のモデル）× 1〜6、Fender ↔ Marshall のトーンスタック、プッシュプルとサグ、
   グリッド電流のブロッキングとカソードのパスコン、コーンの円板モードとセンターキャップ、
@@ -60,6 +64,8 @@ cargo run --release --example render -- renders/legato.wav legato   # ハンマ�
 cargo run --release --example render -- renders/strum.wav strum ghost_strokes=1   # 8 分のパターン（前半は短く切ってゴーストストローク、後半は伸ばす）
 cargo run --release --example render -- renders/rush.wav demo lookahead=0.01   # 先読み 10 ms（頭を切って遅延を補償する）
 cargo run --release --example render -- renders/vibrato.wav vibrato   # 長い音の Auto Vibrato、開放弦、Mod Wheel で揺らす和音
+cargo run --release --example render -- renders/buzz.wav rock action=0.0003 neck_relief=0   # 弦高 0.3 mm でビリつくリフ
+cargo run --release --example render -- renders/jawari.wav note 45 0.8 4 saddle_radius=1   # 平らなサドル（ジャワリ）
 
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release
