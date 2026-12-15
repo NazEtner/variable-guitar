@@ -1,4 +1,4 @@
-"""比較の図を描く: python tools/compare/plot.py <作業フォルダ> docs/comparison"""
+"""比較の図を描く: python tools/compare/plot.py <作業フォルダ> docs/comparison [修正前の作業フォルダ]"""
 import json
 import os
 import sys
@@ -11,6 +11,7 @@ import numpy as np
 
 INK, INK2, GRID_C = "#191919", "#666666", "#e6e6e6"
 SERIES = [("録音", "", "#257de0"), ("モデル（ベロシティ 0.8）", "/v8", "#f47230")]
+BEFORE = ("モデル（修正前）", "/v8", "#a3a3a3")
 plt.rcParams.update({
     "font.family": ["Yu Gothic", "Meiryo", "sans-serif"], "font.size": 10, "text.color": INK, "axes.labelcolor": INK2,
     "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": GRID_C, "axes.spines.top": False, "axes.spines.right": False,
@@ -26,7 +27,7 @@ def freq_axis(ax, ticks):
 
 def legend(fig):
     h = [plt.Line2D([], [], color=c, lw=2, marker="o", ms=5) for _, _, c in SERIES]
-    fig.legend(h, [n for n, _, _ in SERIES], loc="upper right", ncol=2, frameon=False)
+    fig.legend(h, [n for n, _, _ in SERIES], loc="upper right", ncol=3, frameon=False)
 
 
 def t60(res, out):
@@ -35,7 +36,8 @@ def t60(res, out):
     for s, ax in zip(range(1, 7), axs.flat):
         for (name, v, c), r in zip(SERIES, res):
             p = np.array([(d[0], d[1]) for pu in ("Bridge", "Neck") for f in range(13) for d in r[f"{pu}{v}/{s}-{f}"]["decay"].values()])
-            ax.plot(p[:, 0], p[:, 1], "o", ms=2.5, mew=0, color=c, alpha=0.18)
+            if name != BEFORE[0]:
+                ax.plot(p[:, 0], p[:, 1], "o", ms=2.5, mew=0, color=c, alpha=0.18)
             m = [(np.sqrt(a * b), np.median(q)) for a, b in zip(edges, edges[1:]) if len(q := p[(p[:, 0] >= a) & (p[:, 0] < b), 1]) >= 5]
             ax.plot(*zip(*m), "-o", color=c, lw=2, ms=5, mec="white", mew=0.8)
         ax.set_title(f"{s} 弦", loc="left", color=INK, fontsize=10)
@@ -74,7 +76,11 @@ def spectrum(res, out):
 
 if __name__ == "__main__":
     work, out = sys.argv[1:3]
+    before = sys.argv[3:4]
     os.makedirs(out, exist_ok=True)
     res = [json.load(open(os.path.join(work, f))) for f in ("real.json", "synth.json")]
+    if before:  # いちばん下に描く
+        SERIES.insert(0, BEFORE)
+        res.insert(0, json.load(open(os.path.join(before[0], "synth.json"))))
     t60(res, out)
     spectrum(res, out)

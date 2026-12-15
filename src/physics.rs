@@ -24,12 +24,17 @@ const AIR_DENSITY: f32 = 1.2;
 
 /// ナットの溝・フレットと指の肉で失う減衰率 [1/s]（押弦すると指の分だけ増える）。
 /// 駒とネックが動いて失う分は、部分音ごとに body.rs のモードとの結合から出る
-const TERMINATION_OPEN: f32 = 0.5;
-const TERMINATION_FRETTED: f32 = 0.8;
-/// 内部損失 0.1（鋼）のとき 4 kHz の部分音の T60 が 1 s 弱になる係数 [s]
-const INTERNAL_LOSS_COEF: f32 = 1.3e-7;
-/// 巻線どうしの摩擦の分だけ巻弦は内部損失が大きい
-const WOUND_LOSS_FACTOR: f32 = 2.5;
+const TERMINATION_OPEN: f32 = 0.1;
+const TERMINATION_FRETTED: f32 = 0.2;
+/// 内部損失 0.1（鋼）のとき、周波数に比例する損失 [1/s / kHz]（コア径 `LOSS_CORE` で）。
+/// DI 録音の部分音の減衰に合わせた値（DESIGN §8.2, §8.8）
+const INTERNAL_LOSS: f32 = 0.46;
+const LOSS_CORE: f32 = 0.254e-3;
+/// コア径の 2 乗で増える分の上限 [倍]（実物のセットの外の太さで、鳴らなくなるのを防ぐ）
+const LOSS_CORE_MAX: f32 = 8.0;
+/// 巻線どうしの摩擦による、周波数の 2 乗に比例する損失 [1/s / kHz²]（外径 `WINDING_DIAMETER` で、巻弦だけ）
+const WINDING_LOSS: f32 = 0.77;
+const WINDING_DIAMETER: f32 = 0.660e-3;
 /// 部分音ごとの損失のばらつき（±）
 const LOSS_SPREAD: f32 = 0.2;
 
@@ -37,6 +42,8 @@ const LOSS_SPREAD: f32 = 0.2;
 pub struct StringProps {
     /// 外径 [m]
     pub diameter: f32,
+    /// コアの径 [m]（プレーン弦は外径と同じ）
+    pub core: f32,
     /// 線密度 [kg/m]
     pub mu: f32,
     /// 開放弦の張力 [N]（音高から逆算）
@@ -63,7 +70,7 @@ pub fn string_props(p: &Patch, idx: usize, f_open: f32) -> StringProps {
     let d_core = diameter * core;
     let b_open = PI.powi(3) * p.youngs * d_core.powi(4) / (64.0 * tension * p.scale * p.scale);
     let axial = p.youngs * PI * d_core * d_core * 0.25;
-    StringProps { diameter, mu, tension, b_open, wound, axial }
+    StringProps { diameter, core: d_core, mu, tension, b_open, wound, axial }
 }
 
 /// 第 n 部分音の周波数 / 基本周波数。剛性があっても基本周波数は動かさない（§0「音高は変えない」）
@@ -79,9 +86,10 @@ pub fn decay_rate(p: &Patch, s: &StringProps, idx: usize, n: usize, f: f32, fret
     let air = (2.0 * PI * AIR_VISCOSITY
         + 2.0 * PI * s.diameter * (PI * AIR_VISCOSITY * AIR_DENSITY * f).sqrt())
         / (2.0 * s.mu);
-    let w = 2.0 * PI * f;
-    let internal = p.internal_loss * INTERNAL_LOSS_COEF * w * w
-        * if s.wound { WOUND_LOSS_FACTOR } else { 1.0 };
+    let khz = f * 1e-3;
+    let friction = INTERNAL_LOSS * (s.core / LOSS_CORE).powi(2).min(LOSS_CORE_MAX) * khz;
+    let winding = if s.wound { WINDING_LOSS * s.diameter / WINDING_DIAMETER * khz * khz } else { 0.0 };
+    let internal = p.internal_loss / 0.1 * (friction + winding);
     let term = if fretted { TERMINATION_FRETTED } else { TERMINATION_OPEN };
     // 弦ごと・部分音ごとに固定のばらつき（毎回同じ音になる）
     let spread = 1.0 + LOSS_SPREAD * hash_bipolar(idx as u32 + 1, n as u32);
@@ -227,6 +235,21 @@ mod tests {
         // .046 の E2 は実物で約 78 N
         let e2 = string_props(&p, 5, hz(40));
         assert!((e2.tension - 78.0).abs() < 4.0, "T = {}", e2.tension);
+    }
+
+    /// DI 録音（EGFxSet、0〜12 フレットの中央値）の T60 に近い（DESIGN §8.2, §8.8）。
+    /// 駒とネックの結合の分は入っていないので、結合の効きにくい 600 Hz より上で比べる
+    #[test]
+    fn decay_matches_di_recordings() {
+        let p = Patch::default();
+        // (弦, 部分音の周波数 [Hz], 録音の T60 [s])
+        for (idx, f, t60) in [(0, 900.0, 4.2), (0, 1800.0, 3.25), (0, 3500.0, 2.0), (1, 1800.0, 2.95), (2, 1800.0, 2.4), (3, 1800.0, 1.66), (4, 1800.0, 1.35), (5, 1800.0, 1.0)] {
+            let s = string_props(&p, idx, hz(OPEN_NOTES[idx]));
+            // 部分音ごとのばらつきは平均する
+            let sigma = (1..=64).map(|n| decay_rate(&p, &s, idx, n, f, true)).sum::<f32>() / 64.0;
+            let r = 6.908 / sigma / t60;
+            assert!((0.7..1.45).contains(&r), "string {} at {f} Hz: {:.2} s, recorded {t60} s", idx + 1, 6.908 / sigma);
+        }
     }
 
     #[test]
