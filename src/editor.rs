@@ -2,6 +2,7 @@
 //!
 //! 上から: 見出しとメーター、倍音系列、指板、ノブ（3 つのタブ）、PC のキーボードの行。
 
+pub mod edits;
 pub mod fretboard;
 pub mod knob;
 pub mod partials;
@@ -17,6 +18,7 @@ use nih_plug_egui::{create_egui_editor, widgets::ParamSlider, EguiState};
 use crate::engine::EngineView;
 use crate::params::VariableGuitarParams;
 use crate::shared::SharedState;
+use edits::Edits;
 use fretboard::FretboardState;
 use knob::{knob, toggle};
 use pc_keys::PcKeysState;
@@ -50,6 +52,7 @@ struct EditorState {
     tab: Tab,
     board: FretboardState,
     pc_keys: PcKeysState,
+    edits: Edits,
 }
 
 pub fn default_state() -> Arc<EguiState> {
@@ -62,11 +65,27 @@ pub fn create(params: Arc<VariableGuitarParams>, shared: Arc<SharedState>) -> Op
         EditorState::default(),
         |ctx, _| ctx.set_visuals(egui::Visuals::dark()),
         move |ctx, setter, state| {
-            draw(ctx, &params, &shared, setter, state);
+            update(ctx, &params, &shared, setter.raw_context, state);
             // メーターと指板の表示を動かし続ける
             ctx.request_repaint();
         },
     )
+}
+
+/// 1 フレーム分の処理。操作は `Edits` を通してホストに渡す
+fn update(
+    ctx: &egui::Context,
+    params: &VariableGuitarParams,
+    shared: &SharedState,
+    host: &dyn GuiContext,
+    state: &mut EditorState,
+) {
+    let now = ctx.input(|i| i.time);
+    let mut edits = std::mem::take(&mut state.edits);
+    edits.finish(host, now, |param| unsafe { param.unmodulated_normalized_value() });
+    draw(ctx, params, shared, &ParamSetter::new(&edits.recorder), state);
+    edits.send(host, now);
+    state.edits = edits;
 }
 
 /// 1 フレーム分の画面
@@ -375,7 +394,7 @@ mod tests {
     /// ホストの代わり。パラメータを動かす要求を記録する
     #[derive(Default)]
     struct FakeHost {
-        begun: Mutex<i32>,
+        begun: Mutex<Vec<ParamPtr>>,
         set: Mutex<Vec<(ParamPtr, f32)>>,
     }
 
@@ -386,15 +405,15 @@ mod tests {
         fn request_resize(&self) -> bool {
             false
         }
-        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {
-            *self.begun.lock().unwrap() += 1;
+        unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
+            self.begun.lock().unwrap().push(param);
         }
         unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
-            assert_eq!(*self.begun.lock().unwrap(), 1, "set outside begin/end");
+            assert!(self.begun.lock().unwrap().contains(&param), "set outside begin/end");
             self.set.lock().unwrap().push((param, normalized));
         }
-        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {
-            *self.begun.lock().unwrap() -= 1;
+        unsafe fn raw_end_set_parameter(&self, param: ParamPtr) {
+            self.begun.lock().unwrap().retain(|p| *p != param);
         }
         fn get_state(&self) -> PluginState {
             unimplemented!()
@@ -436,8 +455,7 @@ mod tests {
                 ..Default::default()
             };
             let Self { ctx, host, params, shared, state, .. } = self;
-            let setter = ParamSetter::new(host);
-            ctx.run(input, |ctx| draw(ctx, params, shared, &setter, state))
+            ctx.run(input, |ctx| update(ctx, params, shared, host, state))
         }
 
         fn to(&mut self, pos: Pos2) {
@@ -472,8 +490,11 @@ mod tests {
             got
         }
 
-        fn last_set(&self) -> Option<(ParamPtr, f32)> {
-            assert_eq!(*self.host.begun.lock().unwrap(), 0, "begin without end");
+        fn last_set(&mut self) -> Option<(ParamPtr, f32)> {
+            // このホストは値を届けないので、操作の終わりは待ちきれずに送られる
+            self.time += 1.0;
+            self.frame(vec![]);
+            assert!(self.host.begun.lock().unwrap().is_empty(), "begin without end");
             self.host.set.lock().unwrap().last().copied()
         }
     }
@@ -541,6 +562,53 @@ mod tests {
         let tab = rig.find("Amp & FX");
         rig.click(tab);
         rig.find("OVERDRIVE");
+    }
+
+    /// Gain 以外の全部のパラメータが、どこかのタブのノブかボタンで動かせる
+    #[test]
+    fn every_parameter_can_be_changed() {
+        let mut rig = Rig::new();
+        let mut touched = std::collections::HashSet::new();
+        for tab in [Tab::Guitar, Tab::Playing, Tab::AmpFx] {
+            rig.state.tab = tab;
+            rig.frame(vec![]);
+            let out = rig.frame(vec![]);
+            let labels: Vec<Pos2> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                })
+                .filter(|pos| pos.y > 355.0 && pos.y < 700.0)
+                .collect();
+            for at in labels {
+                let pos = at - Vec2::new(0.0, 33.0);
+                // ボタンはクリック、ノブは上下のドラッグで動く
+                for dy in [0.0, 60.0, -60.0] {
+                    rig.state.tab = tab;
+                    rig.host.set.lock().unwrap().clear();
+                    rig.to(pos);
+                    rig.button(pos, true);
+                    if dy != 0.0 {
+                        rig.to(pos + Vec2::new(0.0, dy));
+                    }
+                    rig.button(pos + Vec2::new(0.0, dy), false);
+                    rig.time += 1.0;
+                    if let Some((param, _)) = rig.last_set() {
+                        touched.insert(param);
+                    }
+                }
+            }
+        }
+        let missing: Vec<String> = rig
+            .params
+            .param_map()
+            .into_iter()
+            .filter(|(id, param, _)| id != "gain" && !touched.contains(param))
+            .map(|(id, _, _)| id)
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     /// どのタブでも、ノブが窓からはみ出さず、PC のキーボードの行と重ならない
