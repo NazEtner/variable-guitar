@@ -221,9 +221,38 @@ struct StrokeState {
     moment: Moment,
 }
 
+/// 画面に見せる弦の様子（§15）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StringView {
+    /// 押さえているフレット（0 = 開放）。触れているだけの弦は、触れている位置に近いフレット
+    pub fret: u8,
+    /// ノートが鳴らしている（ノートオフが来ていない）
+    pub held: bool,
+    /// 左手が触れて止めている（ミュート弦・デッドノート・離した弦）
+    pub touched: bool,
+    /// 出力の大きさ（DI、減衰付きのピーク）
+    pub level: f32,
+}
+
+/// 画面に見せるエンジンの様子（§15）。`Engine::view` が作る写し
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineView {
+    pub strings: [StringView; NUM_STRINGS],
+    /// 乗せている手のひら（0 … 1）
+    pub palm: f32,
+    /// 人差し指のフレット
+    pub hand: f32,
+    /// 最後に音程を付けて弾いた（弦, フレット）
+    pub last: (usize, u8),
+}
+
+/// 画面に見せる弦の大きさの減り方 [s]
+const VIEW_DECAY: f32 = 0.05;
+
 pub struct Engine {
     fs: f32,
-    strings: [GuitarString; NUM_STRINGS],
+    /// 1 本 40 KB を超えるのでヒープに置く（値のまま持つと、ホストのメインスレッドのスタックがあふれる）
+    strings: Box<[GuitarString; NUM_STRINGS]>,
     /// 弦ごとに今押さえているノート（離したら None）
     held: [Option<Held>; NUM_STRINGS],
     /// まだ弾いていない（ストロークの途中の）ノート
@@ -268,6 +297,10 @@ pub struct Engine {
     /// CC 1 で受け取ったビブラートの深さ（0 … 1）
     mod_wheel: f32,
     vibrato: Vibrato,
+    /// 画面に見せるための記録（音には影響しない）: 弦ごとの大きさ、手のひら、最後に弾いた弦とフレット
+    levels: [f32; NUM_STRINGS],
+    palm_now: f32,
+    last_played: (usize, u8),
     body: Body,
     rlc: Rlc,
     hum: Hum,
@@ -286,13 +319,19 @@ pub struct Engine {
     buf: [f32; BLOCK],
 }
 
+/// 1 本ずつヒープに作る（配列のままスタックに積まない）
+fn new_strings() -> Box<[GuitarString; NUM_STRINGS]> {
+    let strings: Vec<GuitarString> = (0..NUM_STRINGS).map(GuitarString::new).collect();
+    strings.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!("the length is NUM_STRINGS"))
+}
+
 impl Engine {
     pub fn new(fs: f32) -> Self {
         let mut dc = DcBlocker::default();
         dc.set_cutoff(10.0, fs);
         Self {
             fs,
-            strings: std::array::from_fn(GuitarString::new),
+            strings: new_strings(),
             held: [None; NUM_STRINGS],
             pending: [None; NUM_STRINGS],
             incoming: [None; MAX_NOTES],
@@ -319,6 +358,9 @@ impl Engine {
             released_at: None,
             mod_wheel: 0.0,
             vibrato: Vibrato::default(),
+            levels: [0.0; NUM_STRINGS],
+            palm_now: 0.0,
+            last_played: (NUM_STRINGS - 1, 0),
             body: Body::new(),
             rlc: Rlc::default(),
             hum: Hum::default(),
@@ -581,6 +623,8 @@ impl Engine {
         self.released_at = None;
         self.mod_wheel = 0.0;
         self.vibrato.reset();
+        self.levels = [0.0; NUM_STRINGS];
+        self.palm_now = 0.0;
     }
 
     pub fn active_strings(&self) -> usize {
@@ -595,6 +639,26 @@ impl Engine {
     /// 今どの弦のどのフレットを押さえているか（弦 0 = 1 弦）
     pub fn held_frets(&self) -> [Option<u8>; NUM_STRINGS] {
         std::array::from_fn(|s| self.held[s].map(|h| h.note - self.strings[s].open_note()))
+    }
+
+    /// 画面に見せる様子の写し（§15）
+    pub fn view(&self) -> EngineView {
+        EngineView {
+            strings: std::array::from_fn(|s| {
+                let string = &self.strings[s];
+                let touched = string.touched() && string.is_sounding();
+                let fret = match self.held[s] {
+                    // スライドの途中は、今いるフレット
+                    Some(_) if self.pending[s].is_none() && self.landing[s].is_none() && !touched => string.fret(),
+                    Some(h) => h.note - string.open_note(),
+                    None => 0,
+                };
+                StringView { fret, held: self.held[s].is_some(), touched, level: self.levels[s] }
+            }),
+            palm: self.palm_now,
+            hand: self.fingering.hand(),
+            last: self.last_played,
+        }
     }
 
     /// 溜まったノートオンを弦に割り当て、ストロークの時刻を決める
@@ -1063,11 +1127,13 @@ impl Engine {
         let mut fnut = [[0.0; 2]; NUM_STRINGS];
         let mut dvb = [[0.0; 2]; NUM_STRINGS];
         let mut dvn = [[0.0; 2]; NUM_STRINGS];
+        let mut peak = [0f32; NUM_STRINGS];
         for y in self.buf[..len].iter_mut() {
             let mut acc = 0.0;
             for s in 0..NUM_STRINGS {
                 let (out, b, n) = self.strings[s].step();
                 acc += out;
+                peak[s] = peak[s].max(out.abs());
                 fb[s] = b;
                 fnut[s] = n;
             }
@@ -1076,6 +1142,9 @@ impl Engine {
                 self.strings[s].set_pending(dvb[s], dvn[s]);
             }
             *y = acc;
+        }
+        for s in 0..NUM_STRINGS {
+            self.levels[s] = self.levels[s].max(peak[s] * OUTPUT_SCALE);
         }
         for s in self.strings.iter_mut() {
             s.end_block();
@@ -1098,8 +1167,13 @@ impl Engine {
             self.ghost_strokes();
             self.auto_palm.hold(self.clock, self.fs, len as f32 / self.fs);
             let auto = if self.palm_manual { 0.0 } else { self.auto_palm.amount() };
-            let palm = Touch::palm(patch.palm_mute.max(self.palm_cc).max(auto), patch.palm_position);
+            self.palm_now = patch.palm_mute.max(self.palm_cc).max(auto);
+            let palm = Touch::palm(self.palm_now, patch.palm_position);
             let dt = len as f32 / self.fs;
+            let fade = (-dt / VIEW_DECAY).exp();
+            for level in self.levels.iter_mut() {
+                *level *= fade;
+            }
             let vib = self.advance_vibrato(patch, dt);
             for s in 0..NUM_STRINGS {
                 // 手のひらの当たり方のむらは、弾くたびに変わる
@@ -1116,6 +1190,7 @@ impl Engine {
                         self.lifting[s] = None;
                         self.landing[s] = None;
                         self.last_pluck[s] = Some(self.clock);
+                        self.last_played = (s, p.fret);
                         let from = string.fret();
                         string.set_touch(TOUCH_LEFT, None);
                         match p.art {
@@ -1137,6 +1212,9 @@ impl Engine {
                         self.pending[s] = None;
                         self.lifting[s] = None;
                         self.last_pluck[s] = Some(self.clock);
+                        if p.mute.is_none() {
+                            self.last_played = (s, p.fret);
+                        }
                         self.landing[s] = None;
                         // 押弦の圧力は、押さえているあいだ張力を上げたまま（§7.5）
                         self.press[s] = p.feel.press / 100.0;
@@ -1240,6 +1318,41 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ホストのメインスレッドは 1 MB しかないことがある。プラグインを値で受け渡しても余裕があるように
+    #[test]
+    fn engine_fits_on_a_small_stack() {
+        let size = std::mem::size_of::<Engine>();
+        assert!(size < 32 * 1024, "{size}");
+    }
+
+    /// 画面に見せる様子（§15）: 指定した弦とフレット、離したあと、ミュート弦
+    #[test]
+    fn view_follows_the_strings() {
+        let p = Patch { humanize: 0.0, strum_sloppiness: 0.0, ..Patch::default() };
+        let mut e = Engine::new(48_000.0);
+        energy(&mut e, &p, 0.01);
+        e.note_on_string(57, 0.8, Some(3));
+        energy(&mut e, &p, 0.05);
+        let v = e.view();
+        assert_eq!(v.last, (3, 7));
+        assert_eq!((v.strings[3].fret, v.strings[3].held, v.strings[3].touched), (7, true, false));
+        assert!(v.strings[3].level > 0.01, "{}", v.strings[3].level);
+        assert!(v.strings[0].level < v.strings[3].level * 0.1);
+        e.note_off(57);
+        energy(&mut e, &p, 0.005);
+        let v = e.view();
+        assert!(!v.strings[3].held && v.strings[3].touched);
+        energy(&mut e, &p, 3.0);
+        assert!(e.view().strings[3].level < 1e-3);
+        // 6・4 弦だけのストロークでは、5 弦がミュート弦になる
+        e.note_on_string(43, 0.8, Some(5));
+        e.note_on_string(55, 0.8, Some(3));
+        energy(&mut e, &p, 0.05);
+        let v = e.view();
+        assert!(v.strings[4].touched && !v.strings[4].held && v.strings[4].level > 0.0);
+        assert_eq!(v.strings.map(|s| s.held), [false, false, false, true, false, true]);
+    }
 
     fn energy(e: &mut Engine, p: &Patch, secs: f32) -> f32 {
         let n = (secs * 48_000.0) as usize;

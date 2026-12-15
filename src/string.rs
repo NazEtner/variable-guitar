@@ -339,6 +339,11 @@ impl GuitarString {
         self.touches[slot] = touch;
     }
 
+    /// 左手が触れているか（画面の表示用）
+    pub fn touched(&self) -> bool {
+        self.touches[TOUCH_LEFT].is_some()
+    }
+
     pub fn fret(&self) -> u8 {
         self.fret
     }

@@ -1,7 +1,7 @@
 //! DAW なしで動かすスタンドアロン版（音声と MIDI の入出力を自分で開く）。
 //!
 //! `cargo run --release --bin variable_guitar_standalone -- --help` でオプション一覧。
-//! MIDI キーボードは `--midi-input <名前>` で繋ぐ（画面はまだないので MIDI で弾く）。
+//! MIDI キーボードは `--midi-input <名前>` で繋ぐ（画面の指板と PC のキーボードでも弾ける）。
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use nih_plug::prelude::*;

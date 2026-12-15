@@ -52,12 +52,16 @@ pub struct Pluck {
     pub max_time: f32,
 }
 
+/// 弾く位置（駒から、弦長に対する比）。右手は動かないので、押弦して弦が短くなると相対的にはナット側を弾くことになる
+pub fn pluck_alpha(p: &Patch, length: f32) -> f32 {
+    (p.pluck_pos * p.scale / length).clamp(0.005, 0.5)
+}
+
 impl Pluck {
     pub fn new(p: &Patch, velocity: f32, length: f32) -> Self {
         let v = velocity.clamp(0.0, 1.0);
         let height = MAX_DISPLACEMENT * 10f32.powf((v - 1.0) * VELOCITY_RANGE_DB / 20.0);
-        // 右手は動かないので、押弦して弦が短くなると相対的にはナット側を弾くことになる
-        let alpha = (p.pluck_pos * p.scale / length).clamp(0.005, 0.5);
+        let alpha = pluck_alpha(p, length);
         let release_time =
             REF_RELEASE_TIME * (REF_STIFFNESS / p.pick_stiffness).sqrt() * (1.6 - 0.8 * v);
         let speed = height / (PUSH_TIME * (0.7 + 0.6 * v));

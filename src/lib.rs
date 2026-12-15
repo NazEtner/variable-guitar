@@ -9,6 +9,7 @@
 
 pub mod amp;
 pub mod body;
+pub mod editor;
 pub mod engine;
 pub mod fx;
 pub mod excite;
@@ -17,20 +18,28 @@ pub mod patch;
 pub mod perform;
 pub mod physics;
 pub mod pickup;
+pub mod shared;
 pub mod string;
 pub mod util;
 
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use nih_plug::prelude::*;
 
 use engine::{Engine, BLOCK};
 use params::VariableGuitarParams;
+use shared::{Request, SharedState};
+
+/// 画面のピークメーターの減り方 [s]
+const PEAK_DECAY: f32 = 0.2;
 
 pub struct VariableGuitar {
     params: Arc<VariableGuitarParams>,
     engine: Engine,
+    /// 画面とのやりとり（§15）
+    shared: Arc<SharedState>,
     /// ホストに報告している遅延 [サンプル]
     latency: u32,
     sample_rate: f32,
@@ -41,6 +50,7 @@ impl Default for VariableGuitar {
         Self {
             params: Arc::new(VariableGuitarParams::default()),
             engine: Engine::new(48_000.0),
+            shared: Arc::new(SharedState::default()),
             latency: 0,
             sample_rate: 48_000.0,
         }
@@ -101,6 +111,10 @@ impl Plugin for VariableGuitar {
         self.params.clone()
     }
 
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(self.params.clone(), self.shared.clone())
+    }
+
     fn initialize(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
@@ -136,6 +150,13 @@ impl Plugin for VariableGuitar {
         let bpm = transport.tempo.unwrap_or(120.0) as f32;
         self.engine.set_transport(bpm, beat);
 
+        // 画面で弾かれた音
+        let engine = &mut self.engine;
+        self.shared.drain_requests(|r| match r {
+            Request::On { note, velocity, string } => engine.note_on_string(note, velocity, string),
+            Request::Off { note } => engine.note_off(note),
+        });
+
         let num_samples = buffer.samples();
         let output = buffer.as_slice();
         let (left, right) = output.split_at_mut(1);
@@ -163,6 +184,11 @@ impl Plugin for VariableGuitar {
             self.engine.render(&patch, &mut left[start..end], &mut right[start..end]);
             start = end;
         }
+
+        let peak = left.iter().chain(right.iter()).fold(0f32, |m, x| m.max(x.abs()));
+        let fade = (-(num_samples as f32) / (PEAK_DECAY * self.sample_rate)).exp();
+        self.shared.peak.store(peak.max(self.shared.peak.load(Ordering::Relaxed) * fade), Ordering::Relaxed);
+        self.shared.set_view(&self.engine.view());
 
         ProcessStatus::KeepAlive
     }

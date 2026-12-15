@@ -44,6 +44,8 @@
   グリッド電流のブロッキングとカソードのパスコン、コーンの円板モードとセンターキャップ、
   密閉 ↔ 開放の箱、マイクの位置と距離、部屋の初期反射（ここからステレオ）。`Amp` を切れば DI のまま出る
 - エフェクト（§14）: Compressor、Overdrive（Tube Screamer 型）、Chorus、Delay（テンポ同期）、Reverb（Spring ほか 6 種）
+- 画面（§15）: 最後に弾いた音の倍音系列、実際の比で描いた指板（押さえているフレット・止めている弦・鳴っている弦、
+  ピックとピックアップと手のひらの位置）、3 つのタブに分けた全部のノブ
 
 ## 使い方
 
@@ -71,6 +73,15 @@ cargo run --release --example render -- renders/jawari.wav note 45 0.8 4 saddle_
 # プラグイン（target/bundled に CLAP / VST3）
 cargo xtask bundle variable_guitar --release
 
-# スタンドアロン（画面はまだないので MIDI キーボードで弾く）
+# スタンドアロン（画面の指板か PC のキーボード、MIDI キーボードで弾く）
+cargo run --release --bin variable_guitar_standalone
 cargo run --release --bin variable_guitar_standalone -- --midi-input <デバイス名>
 ```
+
+画面の操作:
+
+- 指板を押すと、その弦のそのフレットが鳴る。押したまま同じ弦の上を動かすとハンマリングやスライド、弦をまたぐと次の弦を弾く
+- 指板の下の `NECK` `BRIDGE` `PICK` `PALM` を横に動かすと、ピックアップ・弾く位置・手のひらの位置が変わる
+- 倍音系列の部分音にマウスを乗せると、周波数と T60 が出て、指板の弦にそのモードの形が重なる
+- ノブは上下にドラッグ（Shift で細かく）、ホイール、ダブルクリックで既定値
+- PC のキーボード: 画面をクリックしてから `Z` … `M` と `Q` … `P` の 2 段。`←` `→` でオクターブ、`↓` `↑` でベロシティ（指板を押したときの強さにもなる）

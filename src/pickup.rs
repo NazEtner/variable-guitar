@@ -207,6 +207,21 @@ pub struct Rlc {
     key: (f32, f32, f32),
 }
 
+/// H(s) の分母の係数（s² , s, 1）
+fn rlc_coefs(p: &Patch) -> (f64, f64, f64) {
+    let (l, c) = (p.inductance as f64, p.cable_capacitance as f64);
+    let r = COIL_R_PER_HENRY as f64 * l;
+    let rl = LOAD_R as f64;
+    (l * c, l / rl + r * c, 1.0 + r / rl)
+}
+
+/// 周波数 `f` [Hz] での RLC の利得（直流で 1）。画面の表示用
+pub fn rlc_gain(p: &Patch, f: f32) -> f32 {
+    let (a2, a1, a0) = rlc_coefs(p);
+    let w = 2.0 * std::f64::consts::PI * f as f64;
+    (a0 / (a0 - a2 * w * w).hypot(a1 * w)) as f32
+}
+
 impl Rlc {
     pub fn update(&mut self, p: &Patch, fs: f32) {
         let key = (p.inductance, p.cable_capacitance, fs);
@@ -214,10 +229,7 @@ impl Rlc {
             return;
         }
         self.key = key;
-        let (l, c) = (p.inductance as f64, p.cable_capacitance as f64);
-        let r = COIL_R_PER_HENRY as f64 * l;
-        let rl = LOAD_R as f64;
-        let (a2, a1, a0) = (l * c, l / rl + r * c, 1.0 + r / rl);
+        let (a2, a1, a0) = rlc_coefs(p);
         // 共振で周波数がずれないように、そこで双一次変換を合わせる
         let w0 = (a0 / a2).sqrt().min(0.95 * PI as f64 * fs as f64);
         let k = w0 / (w0 / (2.0 * fs as f64)).tan();

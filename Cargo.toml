@@ -18,6 +18,9 @@ path = "src/bin/standalone.rs"
 
 [dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs", "standalone"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+# nih_plug_egui と同じ版。Windows でキー入力が窓に届かない問題の回避策を有効にするためだけに書く（variable-piano と同じ）
+egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", default-features = false, features = ["windows_keyboard_workaround"] }
 # スタンドアロン版で、出力デバイスの今のサンプルレートを調べる（nih-plug が使うのと同じ版）
 cpal = "0.15"
 

@@ -4,11 +4,16 @@
 use std::sync::Arc;
 
 use nih_plug::prelude::*;
+use nih_plug_egui::EguiState;
 
 use crate::patch::Patch;
 
 #[derive(Params)]
 pub struct VariableGuitarParams {
+    /// 画面の大きさ（§15）
+    #[persist = "editor-state"]
+    pub editor_state: Arc<EguiState>,
+
     // --- 弦 ---
     #[id = "gauge"]
     pub gauge: FloatParam,
@@ -251,6 +256,8 @@ fn lin_param(name: &str, default: f32, min: f32, max: f32, unit: &'static str, d
 impl Default for VariableGuitarParams {
     fn default() -> Self {
         Self {
+            editor_state: crate::editor::default_state(),
+
             gauge: log_param("Gauge", 0.254, 0.05, 3.0, " mm", 3),
             gauge_tracking: lin_param("Gauge Tracking", 1.0, 0.0, 1.0, "", 2),
             core_ratio: lin_param("Core Ratio", 1.0, 0.3, 1.0, "", 2),
@@ -376,6 +383,11 @@ impl Default for VariableGuitarParams {
 impl VariableGuitarParams {
     /// DSP が読むスナップショット。`samples` は平滑化を進めるサンプル数
     pub fn patch(&self, samples: u32) -> Patch {
+        Patch { gain: self.gain.smoothed.next_step(samples), ..self.snapshot() }
+    }
+
+    /// 平滑化を進めない写し（画面はこちらを読む。平滑化を進めるのは音声スレッドだけ）
+    pub fn snapshot(&self) -> Patch {
         Patch {
             gauge: self.gauge.value() * 1e-3,
             gauge_tracking: self.gauge_tracking.value(),
@@ -479,7 +491,7 @@ impl VariableGuitarParams {
             reverb_mix: self.reverb_mix.value(),
             reverb_tail: self.reverb_tail.value(),
 
-            gain: self.gain.smoothed.next_step(samples),
+            gain: self.gain.value(),
         }
     }
 }
