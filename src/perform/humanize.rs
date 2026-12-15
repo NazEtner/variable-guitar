@@ -107,10 +107,12 @@ pub struct Feel {
     pub force: f32,
     /// 押弦の圧力による音程の上がり [セント]
     pub press: f32,
+    /// 手のひらの当たり方のむらの種（§7.7）。揺らぎがなければいつも同じ
+    pub skin: u32,
 }
 
 impl Feel {
-    pub const NONE: Self = Self { pos: 0.0, angle: 0.0, force: 1.0, press: 0.0 };
+    pub const NONE: Self = Self { pos: 0.0, angle: 0.0, force: 1.0, press: 0.0, skin: 0 };
 }
 
 /// 弦 `string` でノート `note` を弾くときの手の具合。`fretted` なら押弦の圧力も乗せる
@@ -126,6 +128,7 @@ pub fn feel(amount: f32, m: &Moment, note: u8, string: usize, fretted: bool) -> 
         angle: amount * (ANGLE_DRIFT * d(Channel::Angle) + ANGLE_JITTER * j(Channel::Angle)),
         force: (1.0 + amount * (FORCE_DRIFT * d(Channel::Force) + FORCE_JITTER * j(Channel::Force))).max(0.0),
         press,
+        skin: m.key32().wrapping_mul(0x9E37_79B9) ^ (note as u32) << 8,
     }
 }
 

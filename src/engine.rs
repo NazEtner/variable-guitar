@@ -255,6 +255,8 @@ pub struct Engine {
     palm_manual: bool,
     /// 弦ごとの押弦の圧力による音程の上がり [半音]（§7.5）
     press: [f32; NUM_STRINGS],
+    /// 手のひらの当たり方のむらの種（§7.7）
+    skin: [u32; NUM_STRINGS],
     /// 開放のまま弾かれて、これから指が着く弦（§7.7 の 4）
     landing: [Option<Landing>; NUM_STRINGS],
     /// 直前の 2 本以上のストロークで押さえたフレット（コードを替えるときに、どの指が動くかを決める）
@@ -310,6 +312,7 @@ impl Engine {
             auto_palm: AutoPalm::default(),
             palm_manual: false,
             press: [0.0; NUM_STRINGS],
+            skin: [0; NUM_STRINGS],
             lifting: [None; NUM_STRINGS],
             landing: [None; NUM_STRINGS],
             last_shape: None,
@@ -571,6 +574,7 @@ impl Engine {
         self.auto_palm.reset();
         self.palm_manual = false;
         self.press = [0.0; NUM_STRINGS];
+        self.skin = [0; NUM_STRINGS];
         self.lifting = [None; NUM_STRINGS];
         self.landing = [None; NUM_STRINGS];
         self.last_shape = None;
@@ -1098,6 +1102,11 @@ impl Engine {
             let dt = len as f32 / self.fs;
             let vib = self.advance_vibrato(patch, dt);
             for s in 0..NUM_STRINGS {
+                // 手のひらの当たり方のむらは、弾くたびに変わる
+                if let Some(p) = self.pending[s].filter(|p| p.at <= self.clock) {
+                    self.skin[s] = p.feel.skin;
+                }
+                let palm = palm.map(|t| Touch { seed: self.skin[s], ..t });
                 let string = &mut self.strings[s];
                 string.set_vibrato(2f32.powf(vib[s] / 12.0));
                 string.advance(dt);

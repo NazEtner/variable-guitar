@@ -222,6 +222,8 @@ pub struct GuitarString {
     /// 点ごとの R + K·dt と K
     td: [f32; MAX_POINTS],
     tk: [f32; MAX_POINTS],
+    /// 点ごとの、水平偏波に効く割合（垂直は 1）
+    tside: [f32; MAX_POINTS],
     n_points: usize,
     /// Im z → モードの速度（−ω）と、力 F → Im z の変化（−2 dt / (μ l ω)）
     tv: [[f32; MAX_MODES]; POLS],
@@ -229,7 +231,7 @@ pub struct GuitarString {
     /// 2 dt / (μ l)
     tgain: f32,
     /// 点どうしを連立させた (I + D G)⁻¹ と、それを作ったときのモードの数
-    tinv: [[f32; MAX_POINTS]; MAX_POINTS],
+    tinv: [[[f32; MAX_POINTS]; MAX_POINTS]; POLS],
     touch_n: usize,
 
     /// 弾いているピック（離れたら None）
@@ -306,7 +308,8 @@ impl GuitarString {
             tv: [[0.0; MAX_MODES]; POLS],
             ta: [[0.0; MAX_MODES]; POLS],
             tgain: 0.0,
-            tinv: [[0.0; MAX_POINTS]; MAX_POINTS],
+            tinv: [[[0.0; MAX_POINTS]; MAX_POINTS]; POLS],
+            tside: [1.0; MAX_POINTS],
             touch_n: usize::MAX,
             pick: None,
             pphi: [0.0; MAX_MODES],
@@ -620,10 +623,14 @@ impl GuitarString {
                     continue;
                 }
                 let p = self.n_points;
+                // 皮膚の当たり方のむら。力をかける側と速度を拾う側で同じ重みなので、エネルギーを作ることはない
+                let seed = t.seed ^ (self.idx as u32 + 1) << 24;
+                let grip = 1.0 + t.grain * hash_bipolar(seed, i as u32 + 1);
                 for k in 0..self.n_modes {
                     let kn = (k + 1) as f32 * std::f32::consts::PI / l;
-                    self.tphi[p][k] = (kn * x).sin();
+                    self.tphi[p][k] = grip * (kn * x).sin();
                 }
+                self.tside[p] = t.lateral;
                 self.tk[p] = t.stiffness / np as f32;
                 self.td[p] = t.damping / np as f32 * z + self.tk[p] / fs;
                 self.n_points += 1;
@@ -836,15 +843,27 @@ impl GuitarString {
     /// G_ij = 2 dt/(μ l) Σ φ_i φ_j は、点 j に力をかけたとき点 i の速度がどれだけ変わるか
     fn prepare_touch(&mut self, n: usize) {
         let np = self.n_points;
-        let mut a = [[0.0f32; MAX_POINTS]; MAX_POINTS];
+        let mut a = [[[0.0f32; MAX_POINTS]; MAX_POINTS]; POLS];
         for i in 0..np {
             for j in 0..np {
                 let g: f32 = (0..n).map(|k| self.tphi[i][k] * self.tphi[j][k]).sum::<f32>() * self.tgain;
-                a[i][j] = if i == j { 1.0 } else { 0.0 } + self.td[i] * g;
+                for (pol, a) in a.iter_mut().enumerate() {
+                    a[i][j] = if i == j { 1.0 } else { 0.0 } + self.td[i] * self.side(i, pol) * g;
+                }
             }
         }
-        self.tinv = invert(a, np);
+        self.tinv = a.map(|a| invert(a, np));
         self.touch_n = n;
+    }
+
+    /// 触れている点 `p` が偏波 `pol` に効く割合
+    #[inline]
+    fn side(&self, p: usize, pol: usize) -> f32 {
+        if pol == 0 {
+            1.0
+        } else {
+            self.tside[p]
+        }
     }
 
     /// 触れている点の力を陰的に解いて、モードの速度に返す（1 サンプル分）
@@ -868,11 +887,11 @@ impl GuitarString {
             // (I + D G) F = −(D v + K y)
             let mut rhs = [0.0f32; MAX_POINTS];
             for p in 0..np {
-                rhs[p] = self.td[p] * v[p] + self.tk[p] * y[p];
+                rhs[p] = (self.td[p] * v[p] + self.tk[p] * y[p]) * self.side(p, pol);
             }
             let mut f = [0.0f32; MAX_POINTS];
             for i in 0..np {
-                f[i] = -(0..np).map(|j| self.tinv[i][j] * rhs[j]).sum::<f32>();
+                f[i] = -(0..np).map(|j| self.tinv[pol][i][j] * rhs[j]).sum::<f32>();
             }
             for k in 0..n {
                 let mut acc = 0.0;
@@ -1259,16 +1278,64 @@ mod tests {
     fn touching_the_middle_leaves_the_octave() {
         // 12 フレット（弦の中央）に軽く、狭く触れると、奇数次は止まり 2 倍音が残る（ハーモニクス）
         let scale = Patch::default().scale;
-        let t = Touch { x: scale * 0.5, width: 0.001, damping: 4.0, stiffness: 0.0, points: 2 };
+        let t = Touch { x: scale * 0.5, width: 0.001, damping: 4.0, stiffness: 0.0, points: 2, lateral: 1.0, grain: 0.0, seed: 0 };
         let (amps, _) = ring(Some(t), 0, 0.5);
         assert!(amps[1] > amps[0] * 20.0, "2nd {} vs 1st {}", amps[1], amps[0]);
     }
 
     #[test]
     fn heavy_touch_stays_finite() {
-        let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5, points: 2 };
+        let t = Touch { x: 0.01, width: 0.002, damping: 1e6, stiffness: 1e5, points: 2, lateral: 0.2, grain: 0.5, seed: 1 };
         let (amps, e) = ring(Some(t), 3, 0.2);
         assert!(e.is_finite() && amps.iter().all(|a| a.is_finite()));
+    }
+
+    /// 手のひら（§7.7）を乗せて、ピックを当てずに全モードを同じ強さで揺らし、`secs` 秒後の偏波ごと・モードごとの振幅を返す
+    fn palm_decay(seed: u32, secs: f32) -> [Vec<f32>; POLS] {
+        let fs = 48_000.0;
+        let p = Patch::default();
+        let mut s = GuitarString::new(5);
+        s.set_fret(0);
+        s.set_touch(TOUCH_PALM, Touch::palm(0.8, 0.01).map(|t| Touch { seed, ..t }));
+        s.update(&p, 0.0, fs);
+        s.n_live = s.n_modes;
+        for pol in 0..POLS {
+            s.zr[pol][..20].fill(1e-5);
+        }
+        for _ in 0..(secs * fs / 32.0) as usize {
+            s.update(&p, 0.0, fs);
+            for _ in 0..32 {
+                s.step();
+            }
+            s.end_block();
+        }
+        std::array::from_fn(|pol| (0..20).map(|k| s.zr[pol][k].hypot(s.zi[pol][k])).collect())
+    }
+
+    #[test]
+    fn palm_stops_the_vertical_motion_first() {
+        let [v, h] = palm_decay(1, 0.1);
+        // 1〜2 次はこの時間ではほとんど減らない。8 次あたりより上は、強く押さえる垂直のほうが節に近づいて逆に残る
+        assert!((2..6).all(|k| h[k] > v[k]), "{h:?} {v:?}");
+    }
+
+    #[test]
+    fn palm_leaves_the_fundamental_longest() {
+        // 低い部分音は次数の順に消える。2〜4 倍音だけが残ると、ハーモニクスのように聞こえる
+        for seed in 0..20 {
+            for a in palm_decay(seed, 0.2) {
+                assert!((0..4).all(|k| a[k] > a[k + 1]), "seed {seed}: {:?}", &a[..6]);
+            }
+        }
+    }
+
+    #[test]
+    fn palm_lands_differently_each_time() {
+        let a = palm_decay(1, 0.05);
+        assert_eq!(a, palm_decay(1, 0.05), "same seed, same note");
+        let b = palm_decay(2, 0.05);
+        let differ = a[0].iter().zip(&b[0]).filter(|(x, y)| (*x / *y).ln().abs() > 0.1).count();
+        assert!(differ >= 5, "{a:?} {b:?}");
     }
 
     /// `before` 秒鳴らした弦（なければ静かな弦）を弾き直し、その後 `secs` 秒の出力を返す

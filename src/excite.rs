@@ -157,8 +157,13 @@ const LEFT_MUTE_STIFFNESS: f32 = 300.0;
 /// 左手が触れる幅 [m]（2 本の指の腹が並んでいる）
 const LEFT_MUTE_WIDTH: f32 = 0.016;
 /// Palm Mute = 1 のときの手のひらの抵抗（√(Tμ) の倍数）とばね [N/m]
-const PALM_DAMPING: f32 = 20.0;
-const PALM_STIFFNESS: f32 = 1000.0;
+/// （Guitar-TECHS のパームミュートの部分音の T60 に、Palm Mute = 0.8 で合わせた値。tools/compare/palm.py）
+const PALM_DAMPING: f32 = 12.0;
+const PALM_STIFFNESS: f32 = 3000.0;
+/// 水平（指板と平行）の抵抗とばねの割合。手のひらは上から押さえるので、横には皮膚がずれるだけで弱く効く
+const PALM_LATERAL: f32 = 0.3;
+/// 皮膚の当たり方のむら（触れている点ごとの強さの幅）
+const PALM_GRAIN: f32 = 0.5;
 /// 手のひらが触れる幅 [m]
 const PALM_WIDTH: f32 = 0.02;
 /// 左手が触れる点の数（幅の両端）
@@ -184,6 +189,12 @@ pub struct Touch {
     pub stiffness: f32,
     /// 触れている点の数（1 なら中心だけ）
     pub points: usize,
+    /// 水平（指板と平行）の抵抗とばねの、垂直に対する割合
+    pub lateral: f32,
+    /// 当たり方のむら: 触れている点ごとの強さを 1 ± grain の範囲で変える
+    pub grain: f32,
+    /// むらの乱数の種（1 音ごとに変える）
+    pub seed: u32,
 }
 
 impl Touch {
@@ -195,6 +206,9 @@ impl Touch {
             damping: LEFT_MUTE_DAMPING,
             stiffness: LEFT_MUTE_STIFFNESS,
             points: LEFT_MUTE_POINTS,
+            lateral: 1.0,
+            grain: 0.0,
+            seed: 0,
         }
     }
 
@@ -216,6 +230,9 @@ impl Touch {
             damping: PALM_DAMPING * a,
             stiffness: PALM_STIFFNESS * a,
             points: PALM_POINTS,
+            lateral: PALM_LATERAL,
+            grain: PALM_GRAIN,
+            seed: 0,
         })
     }
 }
