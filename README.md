@@ -1,7 +1,7 @@
 # Variable Guitar
 
 弦・ピック・ピックアップを、実物の値から物理的にありえない値まで連続的に変えられるエレキギター音源（モーダル合成、nih-plug）。
-設計は [docs/DESIGN.md](docs/DESIGN.md)。
+設計は [docs/DESIGN.md](docs/DESIGN.md)、実際の DI 録音との比較は [docs/comparison](docs/comparison/README.md)。
 
 ## 今できること（DESIGN §10 の 1〜6 と 7 の一部）
 
